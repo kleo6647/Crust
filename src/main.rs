@@ -42,7 +42,7 @@ use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegDeleteKeyVa
 use windows::Win32::System::SystemInformation::{GetLocalTime, GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::{HOT_KEY_MODIFIERS, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey};
-use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_SYSTEM_AWARE, SetProcessDpiAwarenessContext};
+use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, DPI_AWARENESS_CONTEXT_SYSTEM_AWARE, SetProcessDpiAwarenessContext};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, Result, w};
@@ -64,6 +64,7 @@ const ON_OFF: usize = 6;
 const SMALL: usize = 7;
 const UPDATE: usize = 8;
 const MIC: usize = 9;
+const SCREENSHOT: usize = 10;
 /// The timer that gives back start-up memory.
 const TRIM: usize = 2;
 /// The timer that looks for a new version: right after the start, then every hour, in case it was not possible before.
@@ -148,6 +149,7 @@ struct App {
     on: bool,
     config: Config,
     shared: Shared,
+    shots: Option<mpsc::Sender<video::ShotRequest>>,
     recording: bool,
     /// Files still being written. Quitting waits for them.
     writers: Vec<JoinHandle<()>>,
@@ -219,26 +221,68 @@ impl App {
         self.saving("Saving replay");
         let (folder, kind) = self.place("Replay");
         self.write_in_background(move |window| {
-            // Low priority, so writing the file does not disturb the game.
-            unsafe {
-                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+            // Background mode lowers both CPU and disk I/O priority so saving a replay does not disturb the game.
+            let bg = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN).is_ok() };
+            if !bg {
+                unsafe {
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+                }
             }
-            window.notify(match mp4::save_replay(&folder, &kind, snapshot) {
+            let result = mp4::save_replay(&folder, &kind, snapshot);
+            if bg {
+                unsafe {
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
+                }
+            }
+            window.notify(match result {
                 Ok(p) => Notice { title: "Replay saved", text: p.display().to_string(), ok: true, recording_ended: false },
                 Err(text) => Notice { title: "Replay not saved", text, ok: false, recording_ended: false },
             });
         });
     }
 
+    fn take_screenshot(&self) {
+        let Some(shots) = &self.shots else { return };
+        let (folder, kind) = self.place("Screenshot");
+        let window = self.window;
+        let volume = self.config.own_volume;
+        let req = video::ShotRequest {
+            folder,
+            kind,
+            done: Box::new(move |result| {
+                if result.is_ok() {
+                    std::thread::spawn(move || sound::play(sound::SAVED, volume));
+                }
+                window.notify(match result {
+                    Ok(p) => Notice { title: "Screenshot saved", text: p.display().to_string(), ok: true, recording_ended: false },
+                    Err(text) => Notice { title: "Screenshot not saved", text, ok: false, recording_ended: false },
+                });
+            }),
+        };
+        if shots.send(req).is_err() {
+            window.notify(Notice {
+                title: "Screenshot not saved",
+                text: "Screen capture is not running".into(),
+                ok: false,
+                recording_ended: false,
+            });
+        }
+    }
+
     fn toggle_recording(&mut self) {
         if self.recording {
             self.recording = false;
+            toast::set_recording_indicator(false);
             self.shared.lock().unwrap().stop_recording();
             self.saving("Saving recording");
         } else {
             self.recording = true;
+            if self.config.recording_indicator {
+                toast::set_recording_indicator(true);
+            }
             let volume = self.config.own_volume;
             std::thread::spawn(move || sound::play(sound::ON, volume));
+            toast::show("Recording started", Look::On, None);
             let (sender, events) = mpsc::channel();
             self.shared.lock().unwrap().start_recording(sender);
             let (folder, kind) = self.place("Recording");
@@ -279,6 +323,7 @@ impl App {
 
     fn finish_files(&mut self) {
         self.recording = false;
+        toast::set_recording_indicator(false);
         self.shared.lock().unwrap().stop_recording();
         for w in self.writers.drain(..) {
             let _ = w.join();
@@ -322,6 +367,7 @@ impl App {
     fn show(&mut self, n: Notice) {
         if n.recording_ended {
             self.recording = false;
+            toast::set_recording_indicator(false);
             self.shared.lock().unwrap().stop_recording();
         }
         // Some games hide everything on top of them, so there is a sound too. `saving` played the one for a clip.
@@ -354,17 +400,29 @@ fn open(target: &std::path::Path) {
 }
 
 fn menu_command(window: HWND) -> usize {
-    let (on, recording, save_key, record_key, on_off_key, discord_key) = APP.with_borrow(|a| {
+    let (on, recording, save_key, record_key, screenshot_key, on_off_key, discord_key) = APP.with_borrow(|a| {
         let a = a.as_ref().unwrap();
         let c = &a.config;
-        (a.on, a.recording, c.save_key.text.clone(), c.record_key.text.clone(), c.on_off_key.text.clone(), c.discord_key.text.clone())
+        (
+            a.on,
+            a.recording,
+            c.save_key.text.clone(),
+            c.record_key.text.clone(),
+            c.screenshot_key.text.clone(),
+            c.on_off_key.text.clone(),
+            c.discord_key.text.clone(),
+        )
     });
     let mic = APP.with_borrow(|a| a.as_ref().map(|a| a.config.clone()).filter(|c| c.mic));
     let entry = |id: usize, text: &str, key: &str| (id, text.to_string(), key.to_string());
     let line = || entry(0, "", "");
     let mut entries = vec![entry(ON_OFF, if on { "Turn off" } else { "Turn on" }, &on_off_key), line()];
     if on {
-        entries.extend([entry(SAVE, "Save replay", &save_key), entry(RECORD, if recording { "Stop recording" } else { "Start recording" }, &record_key)]);
+        entries.extend([
+            entry(SAVE, "Save replay", &save_key),
+            entry(RECORD, if recording { "Stop recording" } else { "Start recording" }, &record_key),
+            entry(SCREENSHOT, "Take screenshot", &screenshot_key),
+        ]);
         if let Some(c) = mic {
             entries.push(entry(MIC, if c.mic_muted { "Turn microphone on" } else { "Turn microphone off" }, &c.mic_key.text));
         }
@@ -410,15 +468,22 @@ fn has_no_chip() -> bool {
 }
 
 fn unregister_hotkeys(window: HWND) {
-    for id in [SAVE, RECORD, ON_OFF, SMALL, MIC] {
+    for id in [SAVE, RECORD, SCREENSHOT, ON_OFF, SMALL, MIC] {
         let _ = unsafe { UnregisterHotKey(Some(window), id as i32) };
     }
 }
 
 fn register_hotkeys(window: Window, on: bool, config: &Config) {
     unregister_hotkeys(window.0);
-    let keys = [(ON_OFF, &config.on_off_key), (SMALL, &config.discord_key), (SAVE, &config.save_key), (RECORD, &config.record_key), (MIC, &config.mic_key)];
-    let count = if !on { 2 } else if config.mic { 5 } else { 4 };
+    let keys = [
+        (ON_OFF, &config.on_off_key),
+        (SMALL, &config.discord_key),
+        (SAVE, &config.save_key),
+        (RECORD, &config.record_key),
+        (SCREENSHOT, &config.screenshot_key),
+        (MIC, &config.mic_key),
+    ];
+    let count = if !on { 2 } else if config.mic { 6 } else { 5 };
     for (id, key) in keys.into_iter().take(count) {
         let modifiers = HOT_KEY_MODIFIERS(key.modifiers) | MOD_NOREPEAT;
         if unsafe { RegisterHotKey(Some(window.0), id as i32, modifiers, key.vk) }.is_err() {
@@ -458,6 +523,10 @@ fn start_again(arguments: &[&str]) -> std::result::Result<(), String> {
 
 /// Tells about a new version at every start, and once a day while it keeps running. Never during a game.
 fn look_for_news() {
+    let enabled = APP.with_borrow(|a| a.as_ref().is_some_and(|a| a.config.auto_update));
+    if !enabled {
+        return;
+    }
     let playing = game::current().is_some() || APP.with_borrow(|a| a.as_ref().is_some_and(|a| a.playing().is_some()));
     let fresh = FRESH.load(Ordering::Relaxed);
     if playing || !(fresh || update::is_due()) {
@@ -538,6 +607,7 @@ fn command(window: HWND, id: usize) {
     match id {
         SAVE => APP.with_borrow_mut(|a| a.as_mut().unwrap().save_replay()),
         RECORD => APP.with_borrow_mut(|a| a.as_mut().unwrap().toggle_recording()),
+        SCREENSHOT => APP.with_borrow(|a| a.as_ref().unwrap().take_screenshot()),
         MIC => APP.with_borrow_mut(|a| a.as_mut().unwrap().toggle_mic()),
         FOLDER => {
             let folder = APP.with_borrow(|a| a.as_ref().unwrap().config.output.clone());
@@ -636,6 +706,7 @@ fn run(on: bool, show_settings: bool, skip: u32) -> std::result::Result<(), Stri
             MFStartup(MF_VERSION, MFSTARTUP_FULL).map_err(text)?;
         }
         let config = config::load(&config::file(&app_folder()), on && has_no_chip())?;
+        game::set_lists(&config.include_games, &config.exclude_apps);
         set_autostart(config.autostart, config.autostart_on);
         audio::MUTED.store(config.mic_muted, Ordering::Relaxed);
         // On its own, because a sleeping drive takes seconds to wake up.
@@ -670,12 +741,19 @@ fn run(on: bool, show_settings: bool, skip: u32) -> std::result::Result<(), Stri
         WINDOW.set(hwnd);
 
         let shared: Shared = Arc::new(Mutex::new(Buffer::new(config.replay_seconds, config.mic && config.mic_file)));
+        let (shot_tx, shot_rx) = if on {
+            let (tx, rx) = mpsc::channel();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
         let tray_size = GetSystemMetrics(SM_CXSMICON);
         let app = App {
             window,
             on,
             config: config.clone(),
             shared: shared.clone(),
+            shots: shot_tx,
             recording: false,
             writers: Vec::new(),
             icons: [
@@ -696,7 +774,9 @@ fn run(on: bool, show_settings: bool, skip: u32) -> std::result::Result<(), Stri
         if config.auto_on_off {
             SetTimer(Some(hwnd), 1, 3000, None);
         }
-        SetTimer(Some(hwnd), NEWS, NEWS_FIRST, None);
+        if config.auto_update {
+            SetTimer(Some(hwnd), NEWS, NEWS_FIRST, None);
+        }
         if on {
             SetTimer(Some(hwnd), TRIM, 4000, None);
         }
@@ -722,9 +802,10 @@ fn run(on: bool, show_settings: bool, skip: u32) -> std::result::Result<(), Stri
             }
             workers.push(std::thread::spawn({
                 let (shared, stop, config) = (shared.clone(), stop.clone(), config.clone());
+                let shot_rx = shot_rx.unwrap();
                 move || {
                     start_com();
-                    video::run(&shared, &config, &stop, |e| {
+                    video::run(&shared, &config, &stop, shot_rx, |e| {
                         window.notify(Notice {
                             title: "Screen capture problem",
                             text: e.into(),
@@ -793,7 +874,9 @@ fn start() -> std::result::Result<(), String> {
             }
             return Err("Crust is already running. Right-click its icon near the clock to turn it on or off.".into());
         }
-        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
+        if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).is_err() {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
+        }
         // The folder picker only works on this kind of thread.
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         single
