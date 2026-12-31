@@ -38,8 +38,10 @@ pub struct ShotRequest {
 }
 
 pub fn run(shared: &Shared, config: &Config, stop: &AtomicBool, shots: mpsc::Receiver<ShotRequest>, report: impl Fn(&str)) {
-    unsafe {
-        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    if config.priority_boost {
+        unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+        }
     }
     let mut last_error = String::new();
     let mut active_game = None;
@@ -227,20 +229,39 @@ fn session(
             let got_new = if let Some(sig) = &signal {
                 let earliest = pts - period / 3;
                 let deadline = if last_new { pts + period / 3 } else { pts };
-                timer.wait_until(earliest)?;
-                sig.reset();
-                let mut got = match source.next(&mut converter)? {
-                    Next::New => true,
-                    Next::Same => false,
-                    Next::Changed => return Ok(()),
-                };
-                if !got {
-                    timer.wait_until_or_signal(deadline, sig.handle())?;
-                    got = match source.next(&mut converter)? {
+                let mut got = if now() >= earliest {
+                    sig.reset();
+                    match source.next(&mut converter)? {
                         Next::New => true,
                         Next::Same => false,
                         Next::Changed => return Ok(()),
-                    };
+                    }
+                } else {
+                    false
+                };
+                if !got {
+                    // Single wait per frame: wakes directly on FrameArrived or the static-screen deadline.
+                    loop {
+                        let signaled = timer.wait_until_or_signal(deadline, sig.handle())?;
+                        let after = match source.next(&mut converter)? {
+                            Next::New => true,
+                            Next::Same => false,
+                            Next::Changed => return Ok(()),
+                        };
+                        if after {
+                            if now() < earliest {
+                                timer.wait_until(earliest)?;
+                                if matches!(source.next(&mut converter)?, Next::Changed) {
+                                    return Ok(());
+                                }
+                            }
+                            got = true;
+                            break;
+                        }
+                        if !signaled || now() >= deadline {
+                            break;
+                        }
+                    }
                 }
                 if got {
                     let arrived = now();
@@ -314,7 +335,7 @@ fn session(
                 log_aside("The PC is too busy to record every frame, so Crust now runs before other programs.".into());
             }
 
-            if frame % fps as i64 == 0 {
+            if frame % (3 * fps as i64) == 0 {
                 device.GetDeviceRemovedReason()?;
                 if config.fps.is_none() && screens::rate(monitor) != screen {
                     return Ok(());
