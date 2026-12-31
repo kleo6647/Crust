@@ -19,6 +19,7 @@ mod small;
 mod sound;
 mod toast;
 mod update;
+mod valorant;
 mod video;
 
 use buffer::{Buffer, Shared};
@@ -126,6 +127,7 @@ struct Notice {
 struct Window(HWND);
 // Only used with PostMessageW, which any thread may call.
 unsafe impl Send for Window {}
+unsafe impl Sync for Window {}
 
 impl Window {
     fn notify(self, notice: Notice) {
@@ -700,6 +702,17 @@ fn run(on: bool, show_settings: bool, skip: u32) -> std::result::Result<(), Stri
                     });
                 }
             }));
+            if config.valorant {
+                let (shared, stop, config) = (shared.clone(), stop.clone(), config.clone());
+                workers.push(std::thread::spawn(move || {
+                    valorant::run(&shared, &config, &stop, |result| {
+                        window.notify(match result {
+                            Ok(text) => Notice { title: "VALORANT clips saved", text, ok: true, recording_ended: false },
+                            Err(text) => Notice { title: "No VALORANT clips", text, ok: false, recording_ended: false },
+                        })
+                    });
+                }));
+            }
             workers.push(std::thread::spawn({
                 let stop = stop.clone();
                 move || {

@@ -36,8 +36,10 @@ impl Place {
     }
 }
 
-struct Writer<'a> {
+pub struct Writer<'a> {
     folder: &'a Path,
+    /// Tells the files of two writers apart.
+    name: &'a str,
     files: Vec<Arc<File>>,
     /// Time of the first frame in the newest file, and the size of that file.
     begin: i64,
@@ -45,21 +47,22 @@ struct Writer<'a> {
 }
 
 impl<'a> Writer<'a> {
-    fn new(folder: &'a Path) -> Result<Self> {
+    pub fn new(folder: &'a Path, name: &'a str) -> Result<Self> {
         std::fs::create_dir_all(folder)?;
         // Windows deletes these files when the app ends or crashes, but not when the power goes out.
+        // The ones in use can't be removed.
         for entry in std::fs::read_dir(folder)?.flatten() {
             let name = entry.file_name();
             if name.to_string_lossy().starts_with(PREFIX) {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
-        Ok(Writer { folder, files: Vec::new(), begin: 0, size: 0 })
+        Ok(Writer { folder, name, files: Vec::new(), begin: 0, size: 0 })
     }
 
-    fn write(&mut self, p: &Packet) -> Result<Place> {
+    pub fn write(&mut self, p: &Packet) -> Result<Place> {
         if self.files.is_empty() || p.pts - self.begin >= FILE_SECONDS * SECOND {
-            let path = self.folder.join(format!("{PREFIX}{}-{}.tmp", std::process::id(), p.pts));
+            let path = self.folder.join(format!("{PREFIX}{}-{}-{}.tmp", self.name, std::process::id(), p.pts));
             let file = OpenOptions::new()
                 .read(true)
                 .write(true)
@@ -105,7 +108,7 @@ impl<'a> Writer<'a> {
 /// Moves new frames to the drive twice a second. After an error the replay goes on in memory.
 pub fn run(shared: &Shared, folder: &Path, stop: &AtomicBool, report: impl Fn(&str)) {
     let work = || -> Result<()> {
-        let mut writer = Writer::new(folder)?;
+        let mut writer = Writer::new(folder, "last")?;
         for n in 1u64.. {
             std::thread::sleep(Duration::from_millis(100));
             if stop.load(Ordering::Relaxed) {
@@ -138,7 +141,7 @@ mod tests {
 
         let shared: Shared = Arc::new(Mutex::new(Buffer::new(20, false)));
         shared.lock().unwrap().set_format(VideoFormat { width: 2, height: 2, fps: 10, bitrate: 1, hevc: false, header: vec![] });
-        let mut writer = Writer::new(&folder).unwrap();
+        let mut writer = Writer::new(&folder, "last").unwrap();
         assert_eq!(files(), 0, "old file removed");
         let data = |i: i64| -> Arc<[u8]> { vec![i as u8; 1 + i as usize % 7].into() };
         let mut early = None;

@@ -37,9 +37,28 @@ pub struct Config {
     pub autostart: bool,
     /// Turns on when a game opens and off when it closes.
     pub auto_on_off: bool,
+    /// Makes clips of the best moments after every match of VALORANT.
+    pub valorant: bool,
+    pub moments: Moments,
     pub output: PathBuf,
     /// How big the settings window is. The window itself keeps it inside the screen.
     pub window_size: (u32, u32),
+}
+
+/// What is worth a clip in VALORANT.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Moments {
+    /// This many kills in a round, or more. 0 is never.
+    pub kills: u32,
+    pub clutch: bool,
+    pub knife: bool,
+    pub first_blood: bool,
+    pub thrifty: bool,
+    pub flawless: bool,
+    pub death: bool,
+    pub assist: bool,
+    /// Also in modes without rounds.
+    pub deathmatch: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -92,6 +111,9 @@ fn defaults(base: &Path) -> Config {
         discord_key: hotkey_from(2, 0x76).unwrap(),
         autostart: false,
         auto_on_off: false,
+        // It asks Riot about the match, so it is something to choose.
+        valorant: false,
+        moments: Moments { kills: 3, clutch: true, knife: true, first_blood: false, thrifty: true, flawless: false, death: false, assist: false, deathmatch: false },
         output: base.join("Recordings"),
         window_size: (620, 528),
     }
@@ -108,7 +130,8 @@ fn to_text(c: &Config, base: &Path) -> String {
     format!(
         "# Written by the settings window. Right-click the Crust icon near the clock, then Settings.\n\
          replay_seconds = {}\nbitrate_mbps = {}\nfps = {}\nvideo_size = {size}\nstretch = {}\nhevc = {}\nreplay_in = {}\ngame_sound_only = {}\nmic = {}\nmic_volume = {}\nmic_device = {}\nmic_own_file = {}\ncrust_volume = {}\n\
-         save_replay_key = {}\nrecord_key = {}\non_off_key = {}\ndiscord_copy_key = {}\nstart_with_windows = {}\nauto_on_off = {}\noutput_folder = {}\nsettings_window_size = {}x{}\n",
+         save_replay_key = {}\nrecord_key = {}\non_off_key = {}\ndiscord_copy_key = {}\nstart_with_windows = {}\nauto_on_off = {}\n\
+         valorant_clips = {}\nvalorant_kills = {}\nvalorant_clutch = {}\nvalorant_knife = {}\nvalorant_first_blood = {}\nvalorant_thrifty = {}\nvalorant_flawless = {}\nvalorant_death = {}\nvalorant_assist = {}\nvalorant_deathmatch = {}\noutput_folder = {}\nsettings_window_size = {}x{}\n",
         c.replay_seconds,
         c.bitrate_mbps,
         c.fps,
@@ -127,6 +150,16 @@ fn to_text(c: &Config, base: &Path) -> String {
         c.discord_key.text,
         if c.autostart { "on" } else { "off" },
         if c.auto_on_off { "on" } else { "off" },
+        if c.valorant { "on" } else { "off" },
+        c.moments.kills,
+        if c.moments.clutch { "on" } else { "off" },
+        if c.moments.knife { "on" } else { "off" },
+        if c.moments.first_blood { "on" } else { "off" },
+        if c.moments.thrifty { "on" } else { "off" },
+        if c.moments.flawless { "on" } else { "off" },
+        if c.moments.death { "on" } else { "off" },
+        if c.moments.assist { "on" } else { "off" },
+        if c.moments.deathmatch { "on" } else { "off" },
         output.display(),
         c.window_size.0,
         c.window_size.1
@@ -178,6 +211,16 @@ fn parse(text: &str, base: &Path) -> Result<Config, String> {
             "discord_copy_key" => c.discord_key = parse_hotkey(value)?,
             "start_with_windows" => c.autostart = switch()?,
             "auto_on_off" => c.auto_on_off = switch()?,
+            "valorant_clips" => c.valorant = switch()?,
+            "valorant_kills" => c.moments.kills = number(0, 5)?,
+            "valorant_clutch" => c.moments.clutch = switch()?,
+            "valorant_knife" => c.moments.knife = switch()?,
+            "valorant_first_blood" => c.moments.first_blood = switch()?,
+            "valorant_thrifty" => c.moments.thrifty = switch()?,
+            "valorant_flawless" => c.moments.flawless = switch()?,
+            "valorant_death" => c.moments.death = switch()?,
+            "valorant_assist" => c.moments.assist = switch()?,
+            "valorant_deathmatch" => c.moments.deathmatch = switch()?,
             "output_folder" if !value.is_empty() => c.output = base.join(value),
             "settings_window_size" => {
                 // Not worth stopping the app for, so anything else means the normal size.
@@ -260,6 +303,8 @@ mod tests {
         c.mic_device = "{0.0.1.00000000}.{22e123ab-b54f}".into();
         c.autostart = true;
         c.auto_on_off = true;
+        c.valorant = true;
+        c.moments = Moments { kills: 0, clutch: false, knife: false, first_blood: true, thrifty: false, flawless: true, death: true, assist: true, deathmatch: true };
         c.window_size = (900, 700);
         c.save_key = hotkey_from(6, 0x46).unwrap();
         c.on_off_key = hotkey_from(3, 0x4F).unwrap();
@@ -274,7 +319,7 @@ mod tests {
 
     #[test]
     fn rejects_bad_values() {
-        for bad in ["fps = 0", "stretch = maybe", "mic = yes", "replay_in = on", "mic_volume = 301", "fps = abc", "nonsense", "typo_key = 1", "record_key = Ctrl+", "record_key = F", "record_key = Shift+F", "record_key = A+B"] {
+        for bad in ["fps = 0", "stretch = maybe", "mic = yes", "replay_in = on", "mic_volume = 301", "fps = abc", "nonsense", "typo_key = 1", "valorant_kills = 6", "record_key = Ctrl+", "record_key = F", "record_key = Shift+F", "record_key = A+B"] {
             assert!(parse(bad, Path::new(".")).is_err(), "{bad}");
         }
     }
