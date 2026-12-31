@@ -71,6 +71,28 @@ pub fn main() -> HMONITOR {
     unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) }
 }
 
+/// The current refresh rate of `monitor`, falling back to the primary display.
+pub fn rate(monitor: HMONITOR) -> i32 {
+    unsafe {
+        let mut info = MONITORINFOEXW {
+            monitorInfo: MONITORINFO { cbSize: size_of::<MONITORINFOEXW>() as u32, ..Default::default() },
+            ..Default::default()
+        };
+        if GetMonitorInfoW(monitor, &mut info.monitorInfo).as_bool() {
+            let mut mode = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
+            if EnumDisplaySettingsW(windows::core::PCWSTR(info.szDevice.as_ptr()), ENUM_CURRENT_SETTINGS, &mut mode).as_bool()
+                && mode.dmDisplayFrequency > 0
+            {
+                return mode.dmDisplayFrequency as i32;
+            }
+        }
+        let dc = GetDC(None);
+        let hz = GetDeviceCaps(Some(dc), VREFRESH);
+        ReleaseDC(None, dc);
+        hz
+    }
+}
+
 /// The monitor to record and its refresh rate: the wanted one, or the main one while that is not plugged in.
 pub fn find(wanted: &str) -> (HMONITOR, i32) {
     if !wanted.is_empty()
@@ -78,12 +100,8 @@ pub fn find(wanted: &str) -> (HMONITOR, i32) {
     {
         return (unsafe { MonitorFromPoint(s.corner, MONITOR_DEFAULTTOPRIMARY) }, s.hz);
     }
-    unsafe {
-        let dc = GetDC(None);
-        let hz = GetDeviceCaps(Some(dc), VREFRESH);
-        ReleaseDC(None, dc);
-        (main(), hz)
-    }
+    let m = main();
+    (m, rate(m))
 }
 
 #[cfg(test)]
