@@ -245,7 +245,7 @@ fn about(item: Item) -> Option<&'static str> {
         Mouse => "Shows the mouse in your clips. Turn it off if the mouse disappears in an old game.",
         PcVolume => "How loud the game and other apps are in your clips. What you hear stays the same.",
         DesktopFolder => "Puts clips made without a game in a folder named Desktop, instead of loose between your game folders.",
-        PcSound => "Game only leaves Discord and music out of your clips while a game is open. Off records just your microphone, if that is on. You still hear everything yourself.",
+        PcSound => "Game + Discord keeps your game and Discord voice while leaving out music and browsers. Game only records just the game. Off records only your microphone.",
         Mic => "Adds your voice to your clips.",
         MicDevice => "The microphone that is recorded.",
         MicVolume => "How loud your voice is in your clips.",
@@ -428,8 +428,8 @@ impl Draft {
             DesktopFolder => c.desktop_folder = !c.desktop_folder,
             Storage => c.drive = up,
             PcSound => {
-                let at = next(&[0, 1, 2], pc_sound(c), up);
-                (c.pc_sound, c.game_only) = (at < 2, at == 1);
+                let at = next(&[0, 1, 2, 3], pc_sound(c), up);
+                (c.pc_sound, c.game_only, c.discord_sound) = (at < 3, at == 1 || at == 2, at == 1);
             }
             Mic => c.mic = !c.mic,
             MicFile if c.mic => c.mic_file = !c.mic_file,
@@ -504,7 +504,7 @@ impl Draft {
                 QUALITIES.iter().find(|q| q.0 == c.bitrate_mbps).map_or("Custom", |q| q.1).into()
             }
             Rate => c.fps.map_or_else(|| "Match Hz".into(), |n| format!("{n} FPS")),
-            PcSound => ["Everything", "Game only", "Off"][pc_sound(c)].into(),
+            PcSound => ["Everything", "Game + Discord", "Game only", "Off"][pc_sound(c)].into(),
             Storage => if c.drive { "Drive" } else { "RAM" }.into(),
             Resolution => size_name(c.video_size),
             SaveKey => c.save_key.text.clone(),
@@ -531,7 +531,15 @@ fn device_name(list: &[(String, String)], id: &str) -> String {
 
 /// Which of the choices for the sound of the PC is set.
 fn pc_sound(c: &Config) -> usize {
-    if !c.pc_sound { 2 } else { c.game_only as usize }
+    if !c.pc_sound {
+        3
+    } else if !c.game_only {
+        0
+    } else if c.discord_sound {
+        1
+    } else {
+        2
+    }
 }
 
 /// No, turned off or turned on.
@@ -2516,6 +2524,7 @@ mod tests {
             drive: false,
             pc_sound: true,
             game_only: false,
+            discord_sound: false,
             pc_volume: 100,
             mic: false,
             mic_muted: false,
@@ -2625,12 +2634,17 @@ mod tests {
     #[test]
     fn pc_sound_goes_from_everything_to_off() {
         let mut d = draft();
-        let seen = [true, true, true, false, false, false].map(|up| {
+        let seen = [true, true, true, true, false, false, false, false].map(|up| {
             d.step(PcSound, up);
-            (d.label(PcSound), d.config.pc_sound, d.config.game_only)
+            (d.label(PcSound), d.config.pc_sound, d.config.game_only, d.config.discord_sound)
         });
-        let [all, game, off] = [("Everything".into(), true, false), ("Game only".into(), true, true), ("Off".into(), false, false)];
-        assert_eq!(seen, [game.clone(), off.clone(), off, game, all.clone(), all]);
+        let [all, discord, game, off] = [
+            ("Everything".into(), true, false, false),
+            ("Game + Discord".into(), true, true, true),
+            ("Game only".into(), true, true, false),
+            ("Off".into(), false, false, false),
+        ];
+        assert_eq!(seen, [discord.clone(), game.clone(), off.clone(), off, game, discord, all.clone(), all]);
     }
 
     #[test]

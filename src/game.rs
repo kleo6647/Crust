@@ -107,7 +107,6 @@ unsafe fn file_name(process: u32) -> Option<String> {
 }
 
 impl Game {
-    #[cfg(test)]
     pub fn of(process: u32) -> Self {
         Game { window: HWND::default(), process }
     }

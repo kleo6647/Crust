@@ -11,7 +11,10 @@ use windows::Win32::Foundation::{CloseHandle, ERROR_TIMEOUT, HANDLE, PROPERTYKEY
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::*;
-use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+};
+use windows::Win32::System::Threading::{CreateEventW, WaitForMultipleObjects, WaitForSingleObject};
 use windows::Win32::System::Variant::VT_BLOB;
 use windows::core::{GUID, HRESULT, HSTRING, Interface, Ref, Result, implement_decl};
 
@@ -115,21 +118,47 @@ pub fn run(shared: &Shared, config: &Config, stop: &AtomicBool, report: impl Fn(
     let mut game = Track::new(eRender, String::new());
     game.off = !config.pc_sound;
     game.game_only = config.game_only;
+    let mut discord = (config.pc_sound && config.game_only && config.discord_sound).then(|| {
+        let mut t = Track::new(eRender, String::new());
+        t.discord = true;
+        t
+    });
     let mut voice = config.mic.then(|| Track::new(eCapture, config.mic_device.clone()));
     while !stop.load(Ordering::Relaxed) {
-        game.wait();
+        wait_for_tracks(&mut game, discord.as_mut());
         if let Some(e) = game.poll() {
             crate::log(&format!("Sound: {e}"));
+        }
+        if let Some(d) = &mut discord {
+            // Only capture Discord separately while `game` is isolating a game; otherwise desktop loopback already has it.
+            d.off = game.game.is_none();
+            if d.off {
+                d.device = None;
+                d.discord_pid = None;
+                d.packets.clear();
+            }
+            if let Some(e) = d.poll() {
+                crate::log(&format!("Discord sound: {e}"));
+            }
         }
         if let Some(e) = voice.as_mut().and_then(Track::poll) {
             report(&format!("Check that it is plugged in and that Windows lets apps use it. {e}"));
         }
         while let Some(p) = game.packets.front() {
-            // The microphone may arrive a little later than the game's sound.
+            // The microphone or Discord track may arrive a little later than the game's sound.
             if voice.as_ref().is_some_and(|v| end(p) > v.timeline.next()) {
                 break;
             }
-            let p = louder(game.packets.pop_front().unwrap(), config.pc_volume);
+            if discord.as_ref().is_some_and(|d| !d.off && end(p) > d.timeline.next()) {
+                break;
+            }
+            let mut p = game.packets.pop_front().unwrap();
+            if let Some(d) = &mut discord
+                && !d.off
+            {
+                p = mix(p, &mut d.packets, 100);
+            }
+            let p = louder(p, config.pc_volume);
             let volume = if MUTED.load(Ordering::Relaxed) { 0 } else { config.mic_volume };
             let sound = match &mut voice {
                 None => (p, None),
@@ -141,6 +170,46 @@ pub fn run(shared: &Shared, config: &Config, stop: &AtomicBool, report: impl Fn(
                 Some(v) => (mix(p, &mut v.packets, volume), None),
             };
             shared.lock().unwrap().push_audio(sound);
+        }
+    }
+}
+
+/// Waits up to 100 ms, waking immediately whenever any event-driven process loopback track delivers audio.
+fn wait_for_tracks(game: &mut Track, mut discord: Option<&mut Track>) {
+    let mut handles = Vec::with_capacity(2);
+    if let Some(ev) = game.event_handle() {
+        handles.push(ev);
+    }
+    if let Some(ev) = discord.as_deref().and_then(Track::event_handle) {
+        handles.push(ev);
+    }
+    if handles.is_empty() {
+        return std::thread::sleep(Duration::from_millis(100));
+    }
+    let deadline = Instant::now() + Duration::from_millis(100);
+    while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+        let ms = left.as_millis().clamp(1, 100) as u32;
+        let result = if handles.len() == 1 {
+            unsafe { WaitForSingleObject(handles[0], ms) }
+        } else {
+            unsafe { WaitForMultipleObjects(&handles, false, ms) }
+        };
+        let index = result.0.wrapping_sub(WAIT_OBJECT_0.0) as usize;
+        if index >= handles.len() {
+            break;
+        }
+        let mut failed = false;
+        if game.event_handle().is_some() && game.collect().is_err() {
+            failed = true;
+        }
+        if let Some(d) = discord.as_deref_mut()
+            && d.event_handle().is_some()
+            && d.collect().is_err()
+        {
+            failed = true;
+        }
+        if failed {
+            break;
         }
     }
 }
@@ -194,6 +263,9 @@ struct Track {
     /// Records only the game instead of the device, as long as one is running.
     game_only: bool,
     game: Option<Game>,
+    /// Records Discord's process tree via WASAPI process loopback (used alongside `game_only`).
+    discord: bool,
+    discord_pid: Option<u32>,
     timeline: Timeline,
     packets: VecDeque<Packet>,
     devices: Option<IMMDeviceEnumerator>,
@@ -210,6 +282,8 @@ impl Track {
             off: false,
             game_only: false,
             game: None,
+            discord: false,
+            discord_pid: None,
             timeline: Timeline { start: now(), frames: 0 },
             packets: VecDeque::new(),
             devices: None,
@@ -219,23 +293,15 @@ impl Track {
         }
     }
 
+    fn event_handle(&self) -> Option<HANDLE> {
+        self.device.as_ref().and_then(|d| d.event.as_ref()).map(|e| e.0)
+    }
+
     /// Waits up to 100 ms. Standard render devices hold a full second of audio, so sleeping 100 ms
     /// saves CPU. Process loopback only buffers ~30 ms, so it wakes immediately on WASAPI's event.
+    #[cfg(test)]
     fn wait(&mut self) {
-        let Some(event) = self.device.as_ref().and_then(|d| d.event.as_ref()).map(|e| e.0) else {
-            return std::thread::sleep(Duration::from_millis(100));
-        };
-        let deadline = Instant::now() + Duration::from_millis(100);
-        while let Some(left) = deadline.checked_duration_since(Instant::now()) {
-            let ms = left.as_millis().clamp(1, 100) as u32;
-            if unsafe { WaitForSingleObject(event, ms) } != WAIT_OBJECT_0 {
-                break;
-            }
-            // `poll` gets the same error and handles it.
-            if self.collect().is_err() {
-                break;
-            }
-        }
+        wait_for_tracks(self, None);
     }
 
     /// Returns an error once, when it is a new one.
@@ -253,6 +319,25 @@ impl Track {
     }
 
     fn read(&mut self) -> Result<()> {
+        if self.discord {
+            // Check every 2 seconds for Discord starting or exiting.
+            let check = self.polls % 20 == 0;
+            self.polls += 1;
+            if check {
+                let alive = self.discord_pid.filter(|pid| Game::of(*pid).is_running());
+                self.discord_pid = alive.or_else(find_discord_process);
+                match self.discord_pid {
+                    Some(pid) => {
+                        let id = format!("discord {pid}");
+                        if self.device.as_ref().is_none_or(|d| d.id != id) {
+                            self.device = Some(Device::of_process(pid, id)?);
+                        }
+                    }
+                    None => self.device = None,
+                }
+            }
+            return self.collect();
+        }
         // Once a second, follow the user to another device.
         let check = self.polls % 10 == 0;
         self.polls += 1;
@@ -290,6 +375,35 @@ impl Track {
             None => Ok(()),
         }
     }
+}
+
+/// Finds the root Discord process ID (whose parent is not also Discord) so Windows process loopback
+/// captures the entire Discord process tree including its audio service child process.
+fn find_discord_process() -> Option<u32> {
+    let mut entries = Vec::new();
+    unsafe {
+        let list = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
+        let mut entry = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut more = Process32FirstW(list, &mut entry).is_ok();
+        while more {
+            let name = entry.szExeFile.split(|c| *c == 0).next().unwrap_or_default();
+            let lower = String::from_utf16_lossy(name).to_ascii_lowercase();
+            if matches!(lower.as_str(), "discord.exe" | "discordptb.exe" | "discordcanary.exe") {
+                entries.push((entry.th32ProcessID, entry.th32ParentProcessID));
+            }
+            more = Process32NextW(list, &mut entry).is_ok();
+        }
+        let _ = CloseHandle(list);
+    }
+    root_pid(&entries)
+}
+
+fn root_pid(entries: &[(u32, u32)]) -> Option<u32> {
+    entries
+        .iter()
+        .find(|(_, parent)| !entries.iter().any(|(pid, _)| pid == parent))
+        .or_else(|| entries.first())
+        .map(|(pid, _)| *pid)
 }
 
 /// The wanted device, or the default one while that is not plugged in.
@@ -628,6 +742,15 @@ mod tests {
         let ms = sound.len() as i64 / BLOCK * 1000 / RATE;
         assert!((895..1000).contains(&ms), "{ms} ms");
         assert!(sound.iter().all(|b| *b == 0));
+    }
+
+    #[test]
+    fn picks_root_discord_process_from_tree() {
+        assert_eq!(root_pid(&[]), None);
+        // Child renderer and audio processes listed before the root browser process.
+        assert_eq!(root_pid(&[(200, 100), (300, 100), (100, 42), (400, 200)]), Some(100));
+        // Fallback when parent cycle or orphaned entry exists.
+        assert_eq!(root_pid(&[(10, 20), (20, 10)]), Some(10));
     }
 
     #[test]

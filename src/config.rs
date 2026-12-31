@@ -31,6 +31,8 @@ pub struct Config {
     pub pc_sound: bool,
     /// Leaves other apps, such as a voice chat, out while a game is running.
     pub game_only: bool,
+    /// When `game_only` is on, also captures Discord voice alongside the game.
+    pub discord_sound: bool,
     /// How loud the game and other apps are in the video.
     pub pc_volume: u32,
     pub mic: bool,
@@ -149,6 +151,7 @@ fn defaults(base: &Path) -> Config {
         drive: false,
         pc_sound: true,
         game_only: false,
+        discord_sound: false,
         pc_volume: 100,
         // Recording a voice is something to choose.
         mic: false,
@@ -188,7 +191,7 @@ fn to_text(c: &Config, base: &Path) -> String {
     };
     format!(
         "# Written by the settings window. Right-click the Crust icon near the clock, then Settings.\n\
-         replay_seconds = {}\nbitrate_mbps = {}\nfps = {fps}\nmonitor = {}\nvideo_size = {size}\nstretch = {}\nhevc = {}\nmouse = {}\nreplay_in = {}\npc_sound = {}\ngame_sound_only = {}\npc_volume = {}\nmic = {}\nmic_muted = {}\nmic_volume = {}\nmic_device = {}\nmic_own_file = {}\ncrust_volume = {}\n\
+         replay_seconds = {}\nbitrate_mbps = {}\nfps = {fps}\nmonitor = {}\nvideo_size = {size}\nstretch = {}\nhevc = {}\nmouse = {}\nreplay_in = {}\npc_sound = {}\ngame_sound_only = {}\ndiscord_sound = {}\npc_volume = {}\nmic = {}\nmic_muted = {}\nmic_volume = {}\nmic_device = {}\nmic_own_file = {}\ncrust_volume = {}\n\
          save_replay_key = {}\nrecord_key = {}\non_off_key = {}\ndiscord_copy_key = {}\nscreenshot_key = {}\nmic_key = {}\nstart_with_windows = {}\nstart_turned_on = {}\nauto_on_off = {}\nauto_update = {}\nrecording_indicator = {}\npriority_boost = {}\ninclude_games = {}\nexclude_apps = {}\noutput_folder = {}\ndesktop_folder = {}\nsettings_window_size = {}x{}\n",
         c.replay_seconds,
         c.bitrate_mbps,
@@ -199,6 +202,7 @@ fn to_text(c: &Config, base: &Path) -> String {
         if c.drive { "drive" } else { "ram" },
         if c.pc_sound { "on" } else { "off" },
         if c.game_only { "on" } else { "off" },
+        if c.discord_sound { "on" } else { "off" },
         c.pc_volume,
         if c.mic { "on" } else { "off" },
         if c.mic_muted { "on" } else { "off" },
@@ -270,6 +274,7 @@ fn parse(text: &str, base: &Path) -> Result<Config, String> {
             }
             "pc_sound" => c.pc_sound = switch()?,
             "game_sound_only" => c.game_only = switch()?,
+            "discord_sound" => c.discord_sound = switch()?,
             "pc_volume" => c.pc_volume = number(*PC_VOLUMES.start(), *PC_VOLUMES.end())?,
             "mic" => c.mic = switch()?,
             "mic_muted" => c.mic_muted = switch()?,
@@ -411,6 +416,7 @@ mod tests {
         c.mic_volume = 250;
         c.pc_sound = false;
         c.game_only = true;
+        c.discord_sound = true;
         c.mic_file = true;
         c.own_volume = 35;
         c.mic_device = "{0.0.1.00000000}.{22e123ab-b54f}".into();
