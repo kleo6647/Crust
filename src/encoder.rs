@@ -88,6 +88,19 @@ struct Cpu {
     done: Vec<Packet>,
 }
 
+fn friendly_name(activate: &IMFActivate) -> String {
+    unsafe {
+        let Ok(len) = activate.GetStringLength(&MFT_FRIENDLY_NAME_Attribute) else {
+            return "Unknown encoder".into();
+        };
+        let mut buf = vec![0u16; len as usize + 1];
+        if activate.GetString(&MFT_FRIENDLY_NAME_Attribute, &mut buf, None).is_err() {
+            return "Unknown encoder".into();
+        }
+        String::from_utf16_lossy(&buf[..len as usize])
+    }
+}
+
 impl Encoder {
     pub fn new(device: &ID3D11Device, settings: Settings) -> Result<Self> {
         let mut error = Error::new(MF_E_TOPO_CODEC_NOT_FOUND, "No video encoder found");
@@ -97,8 +110,11 @@ impl Encoder {
                 continue;
             }
             for activate in available(chip, hevc)? {
+                let name = friendly_name(&activate);
                 match Self::open(&activate, chip, device, Settings { hevc, ..settings }) {
                     Ok(e) => {
+                        let codec = if hevc { "HEVC" } else { "H.264" };
+                        crate::log(&format!("Using video encoder: {name} ({codec})"));
                         if settings.hevc && !hevc {
                             crate::log("No HEVC encoder chip available. Using H.264.");
                         }
@@ -108,6 +124,7 @@ impl Encoder {
                         return Ok(e);
                     }
                     Err(e) => {
+                        crate::log(&format!("Skipped video encoder {name}: {} ({:#010x})", e.message(), e.code().0));
                         let _ = unsafe { activate.ShutdownObject() };
                         error = e;
                     }
@@ -132,25 +149,33 @@ impl Encoder {
             }
 
             // Brands support different settings, so an unsupported one is skipped.
-            let codec: ICodecAPI = transform.cast()?;
-            let set = |key: &GUID, value: VARIANT| {
-                let _ = codec.SetValue(key, &value);
+            let configure_codec = |codec: &ICodecAPI| {
+                let set = |key: &GUID, value: VARIANT| codec.SetValue(key, &value).is_ok();
+                if !set(
+                    &CODECAPI_AVEncCommonRateControlMode,
+                    (eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32).into(),
+                ) {
+                    let _ = set(
+                        &CODECAPI_AVEncCommonRateControlMode,
+                        (eAVEncCommonRateControlMode_UnconstrainedVBR.0 as u32).into(),
+                    );
+                }
+                let _ = set(&CODECAPI_AVEncCommonMeanBitRate, bitrate.into());
+                // With a higher limit, a match uses it all the time after a calm menu.
+                let _ = set(&CODECAPI_AVEncCommonMaxBitRate, bitrate.into());
+                let _ = set(&CODECAPI_AVEncMPVGOPSize, fps.into()); // a keyframe every second
+                let _ = set(&CODECAPI_AVEncMPVDefaultBPictureCount, 0u32.into());
+                // On the CPU this mode takes a third more work.
+                let _ = set(&CODECAPI_AVLowLatencyMode, chip.into());
+                if !chip {
+                    let _ = set(&CODECAPI_AVEncCommonQualityVsSpeed, 0u32.into()); // fastest
+                    // Every thread holds back a few frames, which a replay would miss at its end.
+                    let _ = set(&CODECAPI_AVEncNumWorkerThreads, 4u32.into());
+                }
             };
-            set(
-                &CODECAPI_AVEncCommonRateControlMode,
-                (eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32).into(),
-            );
-            set(&CODECAPI_AVEncCommonMeanBitRate, bitrate.into());
-            // With a higher limit, a match uses it all the time after a calm menu.
-            set(&CODECAPI_AVEncCommonMaxBitRate, bitrate.into());
-            set(&CODECAPI_AVEncMPVGOPSize, fps.into()); // a keyframe every second
-            set(&CODECAPI_AVEncMPVDefaultBPictureCount, 0u32.into());
-            // On the CPU this mode takes a third more work.
-            set(&CODECAPI_AVLowLatencyMode, chip.into());
-            if !chip {
-                set(&CODECAPI_AVEncCommonQualityVsSpeed, 0u32.into()); // fastest
-                // Every thread holds back a few frames, which a replay would miss at its end.
-                set(&CODECAPI_AVEncNumWorkerThreads, 4u32.into());
+            let codec = transform.cast::<ICodecAPI>().ok();
+            if let Some(c) = &codec {
+                configure_codec(c);
             }
 
             let output = MFCreateMediaType()?;
@@ -159,11 +184,22 @@ impl Encoder {
             output.SetUINT32(&MF_MT_AVG_BITRATE, bitrate)?;
             let profile = if hevc { eAVEncH265VProfile_Main_420_8.0 } else { eAVEncH264VProfile_High.0 };
             output.SetUINT32(&MF_MT_MPEG2_PROFILE, profile as u32)?;
-            transform.SetOutputType(0, &output, 0)?;
+            if let Err(e) = transform.SetOutputType(0, &output, 0) {
+                if hevc {
+                    return Err(e);
+                }
+                // Some Intel and older hardware MFTs only accept Main profile.
+                output.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main.0 as u32)?;
+                transform.SetOutputType(0, &output, 0)?;
+            }
             let nv12 = MFCreateMediaType()?;
             set_video_attributes(&nv12, width, height, fps)?;
             nv12.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
             transform.SetInputType(0, &nv12, 0)?;
+            // AMD and Intel MFTs apply some ICodecAPI rate-control properties only after media types are negotiated.
+            if let Some(c) = &codec {
+                configure_codec(c);
+            }
 
             let kind = if chip {
                 // Hands out textures the encoder has finished with, so none is overwritten in use.
