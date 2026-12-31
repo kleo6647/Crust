@@ -33,21 +33,64 @@ fn download(address: &str) -> Result<Vec<u8>, String> {
     if result.status.success() { Ok(result.stdout) } else { Err(String::from_utf8_lossy(&result.stderr).trim().into()) }
 }
 
-/// The first text with this name. Quotes inside of texts have a backslash, so they are never taken for a name.
-fn field<'a>(json: &'a str, name: &str) -> Option<&'a str> {
-    let after = &json[json.find(&format!("\"{name}\""))? + name.len() + 2..];
-    after.trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?.split('"').next()
+/// Advances past one JSON value starting at byte index 0 of `s`, returning the value slice and remainder.
+fn take_value(s: &str) -> Option<(&str, &str)> {
+    let s = s.trim_start();
+    let first = *s.as_bytes().first()?;
+    let end = match first {
+        b'"' => {
+            let mut i = 1;
+            let bytes = s.as_bytes();
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'\\' => i += 2,
+                    b'"' => return Some((&s[..=i], &s[i + 1..])),
+                    _ => i += 1,
+                }
+            }
+            return None;
+        }
+        b'{' | b'[' => {
+            let mut depth = 0usize;
+            let mut in_string = false;
+            let mut i = 0;
+            let bytes = s.as_bytes();
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'\\' if in_string => i += 2,
+                    b'"' => {
+                        in_string = !in_string;
+                        i += 1;
+                    }
+                    b'{' | b'[' if !in_string => {
+                        depth += 1;
+                        i += 1;
+                    }
+                    b'}' | b']' if !in_string => {
+                        depth -= 1;
+                        i += 1;
+                        if depth == 0 {
+                            return Some((&s[..i], &s[i..]));
+                        }
+                    }
+                    _ => i += 1,
+                }
+            }
+            return None;
+        }
+        _ => s.find([',', '}', ']', ' ', '\t', '\r', '\n']).unwrap_or(s.len()),
+    };
+    (end > 0).then_some((&s[..end], &s[end..]))
 }
 
-/// The whole text with this name, with its quotes and line ends as they were written.
-fn long_field(json: &str, name: &str) -> Option<String> {
-    let after = &json[json.find(&format!("\"{name}\""))? + name.len() + 2..];
-    let mut rest = after.trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?.chars();
+/// Decodes a JSON string literal (`"..."`), with its quotes and line ends as they were written.
+fn decode_string(raw: &str) -> Option<String> {
+    let inner = raw.trim().strip_prefix('"')?.strip_suffix('"')?;
+    let mut rest = inner.chars();
     let mut text = String::new();
-    loop {
-        match rest.next()? {
-            '"' => return Some(text),
-            '\\' => match rest.next()? {
+    while let Some(c) = rest.next() {
+        if c == '\\' {
+            match rest.next()? {
                 'n' => text.push('\n'),
                 'r' | 't' | 'b' | 'f' => text.push(' '),
                 'u' => {
@@ -55,11 +98,57 @@ fn long_field(json: &str, name: &str) -> Option<String> {
                     // Emoji take two of these, and are left out.
                     text.extend(u32::from_str_radix(&code, 16).ok().and_then(char::from_u32));
                 }
-                c => text.push(c),
-            },
-            c => text.push(c),
+                other => text.push(other),
+            }
+        } else {
+            text.push(c);
         }
     }
+    Some(text)
+}
+
+/// The raw JSON value for a direct key of a JSON object `{...}`. Ignores keys in nested objects or strings.
+fn object_field<'a>(json: &'a str, wanted: &str) -> Option<&'a str> {
+    let mut rest = json.trim().strip_prefix('{')?.strip_suffix('}')?.trim_start();
+    while !rest.is_empty() {
+        let (key_raw, after_key) = take_value(rest)?;
+        let after_colon = after_key.trim_start().strip_prefix(':')?;
+        let (value, after_value) = take_value(after_colon)?;
+        if decode_string(key_raw).as_deref() == Some(wanted) {
+            return Some(value);
+        }
+        rest = after_value.trim_start();
+        if let Some(next) = rest.strip_prefix(',') {
+            rest = next.trim_start();
+        } else {
+            break;
+        }
+    }
+    None
+}
+
+/// The decoded string value of a direct key in a JSON object.
+fn long_field(json: &str, name: &str) -> Option<String> {
+    decode_string(object_field(json, name)?)
+}
+
+/// Direct elements of a JSON array `[...]`.
+fn array_items(json: &str) -> Vec<&str> {
+    let Some(mut rest) = json.trim().strip_prefix('[').and_then(|s| s.strip_suffix(']')).map(str::trim_start) else {
+        return Vec::new();
+    };
+    let mut items = Vec::new();
+    while !rest.is_empty() {
+        let Some((value, after)) = take_value(rest) else { break };
+        items.push(value);
+        rest = after.trim_start();
+        if let Some(next) = rest.strip_prefix(',') {
+            rest = next.trim_start();
+        } else {
+            break;
+        }
+    }
+    items
 }
 
 /// The list in the text of a release, without the signs for bold and code. Short, so it fits on a small screen.
@@ -75,13 +164,20 @@ fn numbers(version: &str) -> Option<[u32; 3]> {
 
 /// Reads GitHub's answer. None when `current` is the newest.
 fn read(json: &str, current: &str) -> Result<Option<Release>, String> {
-    let version = field(json, "tag_name").and_then(|t| t.strip_prefix('v')).ok_or("GitHub named no version")?;
+    let tag = long_field(json, "tag_name").ok_or("GitHub named no version")?;
+    let version = tag.strip_prefix('v').ok_or("GitHub named no version")?;
     if numbers(version).ok_or("GitHub named a strange version")? <= numbers(current).unwrap_or_default() {
         return Ok(None);
     }
-    let file = json.split("\"name\"").find(|f| f.trim_start_matches([':', ' ']).starts_with(&format!("\"{FILE}\"")));
-    let sha256 = file.and_then(|f| field(f, "digest")).and_then(|d| d.strip_prefix("sha256:"));
-    let sha256 = sha256.ok_or_else(|| format!("{version} has no {FILE}"))?.to_lowercase();
+    let assets = object_field(json, "assets").map(array_items).unwrap_or_default();
+    let asset = assets.into_iter().find(|a| long_field(a, "name").as_deref() == Some(FILE));
+    let digest = asset.and_then(|a| long_field(a, "digest"));
+    let sha256 = digest
+        .as_deref()
+        .and_then(|d| d.strip_prefix("sha256:"))
+        .filter(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| format!("{version} has no {FILE}"))?
+        .to_lowercase();
     let changes = changes(&long_field(json, "body").unwrap_or_default());
     Ok(Some(Release { version: version.into(), changes, sha256 }))
 }
@@ -109,10 +205,12 @@ pub fn look() -> Result<Option<Release>, String> {
     read(&String::from_utf8_lossy(&download(LATEST)?), VERSION)
 }
 
-fn sha256(data: &[u8]) -> String {
+fn sha256(data: &[u8]) -> Result<String, String> {
     let mut hash = [0; 32];
-    let _ = unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, data, &mut hash) };
-    hash.iter().map(|b| format!("{b:02x}")).collect()
+    unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, data, &mut hash) }
+        .ok()
+        .map_err(|e| format!("SHA-256 failed: {}", e.message()))?;
+    Ok(hash.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// Where the new app waits until it takes the place of this one, and where this one goes then.
@@ -123,7 +221,7 @@ fn new_and_old(app: &Path) -> (PathBuf, PathBuf) {
 /// Downloads the new app next to this one, and keeps it only if it is exactly the file on GitHub.
 pub fn fetch(release: &Release) -> Result<(), String> {
     let data = download(&format!("{DOWNLOADS}/v{}/{FILE}", release.version))?;
-    if sha256(&data) != release.sha256 {
+    if sha256(&data)? != release.sha256 {
         return Err("The download is damaged".into());
     }
     let app = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -217,7 +315,34 @@ mod tests {
 
     #[test]
     fn sha256_is_right() {
-        assert_eq!(sha256(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert_eq!(sha256(b"abc").unwrap(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    }
+
+    #[test]
+    fn handles_reordered_fields_and_isolated_assets() {
+        // body before tag_name, digest before name inside asset, and bogus keys inside body text.
+        let json = r#"{
+            "body": "\"tag_name\":\"v9.9.9\" \"name\":\"Crust.exe\" \"digest\":\"sha256:00\"\n- Fix",
+            "assets": [
+                {"digest": "sha256:CAFE", "name": "Crust.exe", "uploader": {"name": "other", "digest": "sha256:dead"}},
+                {"name": "Crust.zip", "digest": "sha256:1234"}
+            ],
+            "tag_name": "v2.1.0"
+        }"#;
+        let found = read(json, "1.0.4").unwrap().unwrap();
+        assert_eq!(found.version, "2.1.0");
+        assert_eq!(found.sha256, "cafe");
+        assert_eq!(found.changes, ["Fix"]);
+
+        // Missing digest on Crust.exe must not steal the digest from the next asset.
+        let missing_digest = r#"{
+            "tag_name": "v2.1.0",
+            "assets": [
+                {"name": "Crust.exe"},
+                {"name": "Crust.zip", "digest": "sha256:1234"}
+            ]
+        }"#;
+        assert!(read(missing_digest, "1.0.4").is_err());
     }
 
     #[test]
