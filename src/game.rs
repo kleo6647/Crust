@@ -1,17 +1,22 @@
 //! Finds the game being played: the window in front, when it covers its whole screen.
 //! It only asks Windows about windows, never the game itself, so anti-cheat has nothing to see.
 
+use std::sync::RwLock;
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::PWSTR;
 
-/// Apps that can cover the whole screen without being a game, by file name.
+/// Apps that can cover the whole screen without being a game, by lowercase file name (sorted).
 const NOT_GAMES: &[&str] = &[
-    "applicationframehost", "brave", "capcut", "chrome", "claude", "code", "discord", "explorer", "firefox", "lockapp",
-    "mpc-hc64", "msedge", "mstsc", "nvidia app", "nvidia overlay", "obs64", "opera", "photos", "powerpnt", "searchhost",
-    "shellexperiencehost", "snippingtool", "spotify", "startmenuexperiencehost", "textinputhost", "vivaldi", "vlc", "zen",
+    "afterfx", "alacritty", "applicationframehost", "blender", "brave", "capcut", "chrome", "claude", "code",
+    "discord", "discordcanary", "discordptb", "explorer", "firefox", "i_view64", "irfanview", "kitty", "kodi",
+    "lockapp", "medal", "mpc-hc64", "mpv", "ms-teams", "msedge", "mstsc", "notion", "nvidia app", "nvidia overlay",
+    "obs32", "obs64", "obsidian", "opera", "overwolf", "overwolfbrowser", "photos", "photosapp", "plex", "potplayer",
+    "potplayermini", "potplayermini64", "powerpnt", "premiere pro", "resolve", "screenclippinghost", "searchhost",
+    "shellexperiencehost", "slack", "snippingtool", "spotify", "startmenuexperiencehost", "steamwebhelper", "stremio",
+    "teams", "telegram", "textinputhost", "vivaldi", "vlc", "wezterm-gui", "windowsterminal", "zen", "zoom",
 ];
 
 #[derive(Clone, Copy)]
@@ -20,25 +25,61 @@ pub struct Game {
     pub process: u32,
 }
 
+static CUSTOM_LISTS: RwLock<(Vec<String>, Vec<String>)> = RwLock::new((Vec::new(), Vec::new()));
+
+/// Updates custom include (always treated as games, even windowed) and exclude lists from config.
+pub fn set_lists(include: &[String], exclude: &[String]) {
+    if let Ok(mut lists) = CUSTOM_LISTS.write() {
+        *lists = (include.to_vec(), exclude.to_vec());
+    }
+}
+
 /// The game in front, if there is one.
 pub fn current() -> Option<Game> {
     unsafe {
         let window = GetForegroundWindow();
-        if window.is_invalid() || !covers_screen(window) {
+        if window.is_invalid() || !IsWindowVisible(window).as_bool() || IsIconic(window).as_bool() {
             return None;
         }
         let mut process = 0;
         GetWindowThreadProcessId(window, Some(&mut process));
+        if process == GetCurrentProcessId() {
+            return None;
+        }
         // Without a file name it can't be told apart from an app of Windows itself.
         let name = file_name(process)?;
-        (process != GetCurrentProcessId() && !NOT_GAMES.contains(&name.as_str())).then_some(Game { window, process })
+        let (included, excluded) = list_match(&name);
+        if included {
+            return Some(Game { window, process });
+        }
+        (!excluded && covers_screen(window)).then_some(Game { window, process })
     }
+}
+
+fn list_match(name: &str) -> (bool, bool) {
+    if let Ok(lists) = CUSTOM_LISTS.read() {
+        let included = lists.0.iter().any(|n| n == name);
+        let excluded = !included && (is_excluded(name) || lists.1.iter().any(|n| n == name));
+        (included, excluded)
+    } else {
+        (false, is_excluded(name))
+    }
+}
+
+fn is_excluded(name: &str) -> bool {
+    NOT_GAMES.binary_search(&name).is_ok()
 }
 
 unsafe fn covers_screen(window: HWND) -> bool {
     unsafe {
+        if !IsWindowVisible(window).as_bool() || IsIconic(window).as_bool() {
+            return false;
+        }
         // A maximized app has a title bar. The desktop belongs to explorer, which is on the list.
         if GetWindowLongW(window, GWL_STYLE) as u32 & WS_CAPTION.0 == WS_CAPTION.0 {
+            return false;
+        }
+        if GetWindowLongW(window, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 != 0 {
             return false;
         }
         let (mut r, mut screen) = (RECT::default(), MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() });
@@ -92,6 +133,16 @@ impl Game {
         let length = unsafe { GetWindowTextW(self.window, &mut text) };
         clean(&String::from_utf16_lossy(&text[..length.max(0) as usize]))
     }
+
+    /// The monitor this game window is currently on.
+    pub fn monitor(&self) -> HMONITOR {
+        unsafe { MonitorFromWindow(self.window, MONITOR_DEFAULTTONEAREST) }
+    }
+
+    /// The top-level window handle of this game.
+    pub fn window(&self) -> HWND {
+        self.window
+    }
 }
 
 fn clean(title: &str) -> Option<String> {
@@ -129,9 +180,36 @@ mod tests {
     }
 
     #[test]
+    fn excluded_apps_list_is_sorted_and_lowercase() {
+        for pair in NOT_GAMES.windows(2) {
+            assert!(pair[0] < pair[1], "NOT_GAMES must be strictly sorted: {} >= {}", pair[0], pair[1]);
+        }
+        for app in NOT_GAMES {
+            assert_eq!(*app, app.to_lowercase());
+            assert!(is_excluded(app));
+        }
+        assert!(!is_excluded("valorant-win64-shipping"));
+    }
+
+    #[test]
+    fn custom_lists_override_defaults() {
+        set_lists(&["chrome".into(), "minecraft".into()], &["customapp".into()]);
+        assert_eq!(list_match("chrome"), (true, false));
+        assert_eq!(list_match("minecraft"), (true, false));
+        assert_eq!(list_match("customapp"), (false, true));
+        assert_eq!(list_match("valorant-win64-shipping"), (false, false));
+        set_lists(&[], &[]);
+    }
+
+    #[test]
     fn knows_when_a_process_ended() {
+        use std::os::windows::process::CommandExt;
         assert!(Game::of(std::process::id()).is_running());
-        let mut child = std::process::Command::new("cmd").args(["/c", "exit"]).spawn().unwrap();
+        let mut child = std::process::Command::new("cmd")
+            .args(["/c", "exit"])
+            .creation_flags(CREATE_NO_WINDOW.0)
+            .spawn()
+            .unwrap();
         child.wait().unwrap();
         assert!(!Game::of(child.id()).is_running());
     }
