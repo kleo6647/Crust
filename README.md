@@ -86,6 +86,12 @@ To remove Crust, turn off *Start with Windows* in the settings, quit it and dele
 
 You can change all of them in the settings. Click the Crust icon near the clock to open them, or right-click it for the menu.
 
+### Recording resolution
+
+In **Recording > Resolution**, **Native** records the captured screen's own size. The **720p auto**, **1080p auto**, **1440p auto** and **2160p auto** choices keep its aspect ratio, including 21:9 and 32:9. They limit the height, never upscale, and keep each side within 4096 pixels. For example, 1080p auto on a 3440 x 1440 screen records 2580 x 1080, without adding bars or squeezing the picture. New settings use 1080p auto (720p auto without a hardware encoder).
+
+Fixed sizes such as **1920 x 1080** are still available in the resolution arrows. They and existing `video_size = 1920x1080` settings keep their old **Stretch to fill** behaviour. From a standard fixed size, press the left arrow once for the auto preset of the same height, or set `video_size = 1080p` in `config.txt`. `video_size = screen` still selects Native. Crust does not remove bars already present in the game or desktop image.
+
 ## How light is it?
 
 Measured in VALORANT on one PC (Ryzen 7 5800X, RTX 2060 Super, 1440p 60 FPS video, 60 second replay in RAM):

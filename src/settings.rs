@@ -1,6 +1,6 @@
 //! The settings window: groups on the left, their names and values on the right, drawn by the app itself. It exists only while open.
 
-use crate::config::{self, Config, Hotkey};
+use crate::config::{self, Config, Hotkey, VideoSize};
 use crate::others::{self, Others};
 use crate::update::{self, Release};
 use std::cell::{Cell, RefCell};
@@ -108,9 +108,11 @@ const BITRATES: std::ops::RangeInclusive<u32> = 1..=150;
 const QUALITIES: [(u32, &str); 5] =
     [(5, "Very low"), (10, "Low"), (20, "Medium"), (28, "High"), (50, "Very high")];
 const RATES: [u32; 4] = [30, 60, 120, 144];
-/// None is the game's own size.
-const SIZES: [Option<(u32, u32)>; 5] =
-    [None, Some((1280, 720)), Some((1920, 1080)), Some((2560, 1440)), Some((3840, 2160))];
+/// (Height, width), ordered for the arrows. A zero width follows the source; (0, 0) is native.
+const SIZES: [(u32, u32); 9] = [
+    (0, 0), (720, 0), (720, 1280), (1080, 0), (1080, 1920),
+    (1440, 0), (1440, 2560), (2160, 0), (2160, 3840),
+];
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Item {
@@ -211,7 +213,7 @@ fn about(item: Item) -> Option<&'static str> {
         Length => "How much of your game is saved when you press the save key. Longer takes more room.",
         Bitrate => "Higher looks sharper, but makes bigger files and takes more room.",
         Quality => "Quick choices for the bit rate above.",
-        Resolution => "The size of the video. In-game keeps the size your game runs at.",
+        Resolution => "Native keeps the screen's size. Auto keeps its shape and never upscales. Choose a fixed size to stretch or add bars.",
         Rate => "How smooth the video is, in pictures a second. 60 is good for most games.",
         Stretch => "Stretches the picture over the whole video, so there are no black bars.",
         Hevc => "Files are about a third smaller. Some players and editors can't open them.",
@@ -343,9 +345,19 @@ impl Draft {
             Bitrate => c.bitrate_mbps = nudge(c.bitrate_mbps, 1).clamp(*BITRATES.start(), *BITRATES.end()),
             Quality => c.bitrate_mbps = next(&QUALITIES.map(|q| q.0), c.bitrate_mbps, up),
             Rate => c.fps = next(&RATES, c.fps, up),
-            Resolution => c.video_size = next(&SIZES, c.video_size, up),
-            // The game's own size has nothing to stretch.
-            Stretch if c.video_size.is_some() => c.stretch = !c.stretch,
+            Resolution => {
+                let current = match c.video_size {
+                    VideoSize::Screen => (0, 0),
+                    VideoSize::Height(h) => (h, 0),
+                    VideoSize::Fixed(w, h) => (h, w),
+                };
+                c.video_size = match next(&SIZES, current, up) {
+                    (0, 0) => VideoSize::Screen,
+                    (h, 0) => VideoSize::Height(h),
+                    (h, w) => VideoSize::Fixed(w, h),
+                };
+            }
+            Stretch if c.video_size.is_fixed() => c.stretch = !c.stretch,
             Hevc => c.hevc = !c.hevc,
             Storage => c.drive = up,
             GameOnly => c.game_only = !c.game_only,
@@ -443,12 +455,11 @@ fn days((year, month, day): (i32, i32, i32)) -> i32 {
     365 * y + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 + day
 }
 
-fn size_name(size: Option<(u32, u32)>) -> String {
+fn size_name(size: VideoSize) -> String {
     match size {
-        None => "In-game".into(),
-        Some((3840, 2160)) => "4K".into(),
-        size @ Some((_, h)) if SIZES.contains(&size) => format!("{h}p"),
-        Some((w, h)) => format!("{w} x {h}"),
+        VideoSize::Screen => "Native".into(),
+        VideoSize::Height(h) => format!("{h}p auto"),
+        VideoSize::Fixed(w, h) => format!("{w} x {h}"),
     }
 }
 
@@ -1192,8 +1203,8 @@ impl Painter<'_> {
                 self.stepper(Quality, "Quality", &draft);
                 self.stepper(Resolution, "Resolution", &draft);
                 self.stepper(Rate, "Frame rate", &draft);
-                // The game's own size has nothing to stretch.
-                let usable = draft.config.video_size.is_some();
+                // Native and adaptive sizes already have the screen's shape.
+                let usable = draft.config.video_size.is_fixed();
                 self.switch(Stretch, "Stretch to fill", usable, usable && draft.config.stretch);
                 self.switch(Hevc, "Smaller video (HEVC)", true, draft.config.hevc);
             }
@@ -2089,7 +2100,7 @@ mod tests {
             replay_seconds: 60,
             bitrate_mbps: 26,
             fps: 60,
-            video_size: Some((1920, 1080)),
+            video_size: VideoSize::Height(1080),
             stretch: true,
             hevc: false,
             drive: false,
@@ -2125,26 +2136,53 @@ mod tests {
     }
 
     #[test]
-    fn resolutions_run_from_in_game_to_4k() {
+    fn resolution_arrows_offer_native_auto_and_fixed_sizes() {
         let mut d = draft();
-        d.config.video_size = None;
+        d.config.video_size = VideoSize::Screen;
         let mut names = vec![d.label(Resolution)];
-        for _ in 0..5 {
+        for _ in 0..SIZES.len() {
             d.step(Resolution, true);
             names.push(d.label(Resolution));
         }
-        assert_eq!(names, ["In-game", "720p", "1080p", "1440p", "4K", "4K"]);
+        assert_eq!(names, [
+            "Native", "720p auto", "1280 x 720", "1080p auto", "1920 x 1080",
+            "1440p auto", "2560 x 1440", "2160p auto", "3840 x 2160", "3840 x 2160",
+        ]);
+        for _ in 0..SIZES.len() {
+            d.step(Resolution, false);
+        }
+        assert_eq!(d.config.video_size, VideoSize::Screen);
     }
 
     #[test]
-    fn stretch_works_with_every_fixed_size() {
+    fn stretch_only_applies_to_explicit_sizes() {
         let mut d = draft();
-        d.config.video_size = Some((3840, 2160));
+        d.config.video_size = VideoSize::Fixed(3840, 2160);
         d.step(Stretch, true);
         assert!(!d.config.stretch);
-        d.config.video_size = None;
-        d.step(Stretch, true);
-        assert!(!d.config.stretch, "not used with In-game");
+        for size in [VideoSize::Screen, VideoSize::Height(1080)] {
+            d.config.video_size = size;
+            d.step(Stretch, true);
+            assert!(!d.config.stretch, "not used with {size:?}");
+        }
+    }
+
+    #[test]
+    fn legacy_sizes_remain_explicit_until_a_preset_is_selected() {
+        let mut d = draft();
+        d.config.video_size = VideoSize::Fixed(3840, 2160);
+        assert_eq!(d.label(Resolution), "3840 x 2160");
+        d.step(Rate, true);
+        assert_eq!(d.config.video_size, VideoSize::Fixed(3840, 2160));
+        // One left arrow selects the adaptive version of the same height.
+        d.step(Resolution, false);
+        assert_eq!(d.config.video_size, VideoSize::Height(2160));
+        assert_eq!(d.config.video_size.dimensions((3440, 1440)), (3440, 1440));
+        d.config.video_size = VideoSize::Fixed(1920, 1080);
+        d.step(Resolution, false);
+        assert_eq!(d.config.video_size, VideoSize::Height(1080));
+        d.step(Resolution, true);
+        assert_eq!(d.config.video_size, VideoSize::Fixed(1920, 1080));
     }
 
     #[test]

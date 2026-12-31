@@ -6,14 +6,52 @@ pub const MIC_VOLUMES: std::ops::RangeInclusive<u32> = 0..=300;
 /// In percent.
 pub const OWN_VOLUMES: std::ops::RangeInclusive<u32> = 0..=100;
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum VideoSize {
+    Screen,
+    /// At most this many lines, keeping the captured screen's aspect ratio.
+    Height(u32),
+    /// A fixed canvas; the stretch setting controls how the source fits it.
+    Fixed(u32, u32),
+}
+
+impl VideoSize {
+    pub fn is_fixed(self) -> bool {
+        matches!(self, Self::Fixed(..))
+    }
+
+    /// Native and adaptive sizes already have the source's shape, apart from even-pixel rounding.
+    pub fn fills_frame(self, stretch: bool) -> bool {
+        !self.is_fixed() || stretch
+    }
+
+    pub fn dimensions(self, (width, height): (u32, u32)) -> (u32, u32) {
+        match self {
+            Self::Fixed(w, h) => (w, h),
+            Self::Screen => (width & !1, height & !1),
+            Self::Height(limit) => {
+                // Do not upscale. Keep both sides within the same encoder limit as fixed sizes.
+                let h = height.min(limit).min(4096);
+                let w = u64::from(width) * u64::from(h) / u64::from(height.max(1));
+                let (w, h) = if w > 4096 {
+                    (4096, u64::from(height) * 4096 / u64::from(width.max(1)))
+                } else {
+                    (w, u64::from(h))
+                };
+                // NV12 stores colour in 2x2 blocks. Rounding must not create zero-sized textures.
+                ((w as u32 & !1).max(2), (h as u32 & !1).max(2))
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
     pub replay_seconds: u32,
     pub bitrate_mbps: u32,
     pub fps: u32,
-    /// None keeps the screen's own size.
-    pub video_size: Option<(u32, u32)>,
-    /// Off keeps the game's shape and adds black bars.
+    pub video_size: VideoSize,
+    /// For fixed sizes only: off keeps the screen's shape and adds black bars.
     pub stretch: bool,
     /// Takes a third less memory and space, but some players cannot open it.
     pub hevc: bool,
@@ -54,7 +92,7 @@ pub fn load(path: &Path, no_chip: bool) -> Result<Config, String> {
     if !path.exists() {
         let mut first = defaults(folder_of(path));
         if no_chip {
-            (first.bitrate_mbps, first.fps, first.video_size) = (10, 30, Some((1280, 720)));
+            (first.bitrate_mbps, first.fps, first.video_size) = (10, 30, VideoSize::Height(720));
         }
         save(path, &first)?;
     }
@@ -75,7 +113,7 @@ fn defaults(base: &Path) -> Config {
         replay_seconds: 60,
         bitrate_mbps: 20,
         fps: 60,
-        video_size: Some((1920, 1080)),
+        video_size: VideoSize::Height(1080),
         stretch: true,
         hevc: false,
         drive: false,
@@ -98,7 +136,11 @@ fn defaults(base: &Path) -> Config {
 }
 
 fn to_text(c: &Config, base: &Path) -> String {
-    let size = c.video_size.map_or("screen".into(), |(w, h)| format!("{w}x{h}"));
+    let size = match c.video_size {
+        VideoSize::Screen => "screen".into(),
+        VideoSize::Height(h) => format!("{h}p"),
+        VideoSize::Fixed(w, h) => format!("{w}x{h}"),
+    };
     // Folders next to the app stay relative, so the app can be moved.
     let output = match c.output.strip_prefix(base) {
         Ok(p) if p.as_os_str().is_empty() => Path::new("."),
@@ -190,14 +232,17 @@ fn parse(text: &str, base: &Path) -> Result<Config, String> {
     Ok(c)
 }
 
-fn parse_size(text: &str) -> Result<Option<(u32, u32)>, String> {
+fn parse_size(text: &str) -> Result<VideoSize, String> {
     if text.eq_ignore_ascii_case("screen") {
-        return Ok(None);
+        return Ok(VideoSize::Screen);
     }
     // H.264 needs even sizes, and graphics card encoders stop at 4096.
     let side = |s: &str| s.trim().parse::<u32>().ok().filter(|n| n % 2 == 0 && (256..=4096).contains(n));
+    if let Some(h) = text.strip_suffix(['p', 'P']).and_then(side) {
+        return Ok(VideoSize::Height(h));
+    }
     let size = text.split_once(['x', 'X']).and_then(|(w, h)| Some((side(w)?, side(h)?)));
-    size.map(Some).ok_or(format!("video_size must be like 1920x1080 or screen, not {text}"))
+    size.map(|(w, h)| VideoSize::Fixed(w, h)).ok_or(format!("video_size must be like 1080p, 1920x1080 or screen, not {text}"))
 }
 
 fn parse_hotkey(text: &str) -> Result<Hotkey, String> {
@@ -248,7 +293,7 @@ mod tests {
         let base = Path::new("X:\\app");
         let mut c = defaults(base);
         assert_eq!(parse(&to_text(&c, base), base), Ok(c.clone()));
-        c.video_size = None;
+        c.video_size = VideoSize::Screen;
         c.stretch = false;
         c.hevc = true;
         c.drive = true;
@@ -281,10 +326,55 @@ mod tests {
 
     #[test]
     fn video_sizes() {
-        assert_eq!(parse_size("1280x720"), Ok(Some((1280, 720))));
-        assert_eq!(parse_size("screen"), Ok(None));
-        for bad in ["1920", "1921x1080", "0x0", "9999x9999", "x"] {
+        assert_eq!(parse_size("1280x720"), Ok(VideoSize::Fixed(1280, 720)));
+        assert_eq!(parse_size("3440x1440"), Ok(VideoSize::Fixed(3440, 1440)));
+        assert_eq!(parse_size("screen"), Ok(VideoSize::Screen));
+        assert_eq!(parse_size("1080p"), Ok(VideoSize::Height(1080)));
+        assert_eq!(parse_size("1440P"), Ok(VideoSize::Height(1440)));
+        for bad in ["1920", "1921x1080", "0x0", "9999x9999", "x", "p", "0p", "1081p", "8192p"] {
             assert!(parse_size(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn resolution_modes_survive_saving_without_changing_legacy_sizes() {
+        let base = Path::new(".");
+        for text in ["screen", "720p", "1080p", "1440p", "2160p", "1920x1080", "3440x1440", "3840x2160"] {
+            let c = parse(&format!("video_size = {text}\nstretch = off"), base).unwrap();
+            let saved = to_text(&c, base);
+            assert!(saved.lines().any(|l| l == format!("video_size = {text}")));
+            assert_eq!(parse(&saved, base), Ok(c));
+        }
+        assert_eq!(defaults(base).video_size, VideoSize::Height(1080));
+        assert_eq!(VideoSize::Fixed(3840, 2160).dimensions((3440, 1440)), (3840, 2160));
+        assert_eq!(VideoSize::Screen.dimensions((3440, 1440)), (3440, 1440));
+    }
+
+    #[test]
+    fn presets_keep_ultrawide_and_other_screen_shapes() {
+        for (screen, limit, expected) in [
+            ((3440, 1440), 720, (1720, 720)),
+            ((3440, 1440), 1080, (2580, 1080)),
+            ((3440, 1440), 1440, (3440, 1440)),
+            ((3440, 1440), 2160, (3440, 1440)),
+            ((2560, 1080), 720, (1706, 720)),
+            ((2560, 1080), 1080, (2560, 1080)),
+            ((5120, 2160), 1080, (2560, 1080)),
+            ((5120, 2160), 2160, (4096, 1728)),
+            ((5120, 1440), 1080, (3840, 1080)),
+            ((5120, 1440), 1440, (4096, 1152)),
+            ((2560, 1440), 1080, (1920, 1080)),
+            ((1920, 1200), 1080, (1728, 1080)),
+            ((1080, 1920), 1080, (606, 1080)),
+            ((1280, 720), 1080, (1280, 720)),
+            ((3441, 1441), 1080, (2578, 1080)),
+        ] {
+            let size = VideoSize::Height(limit).dimensions(screen);
+            assert_eq!(size, expected, "{screen:?} at {limit}p");
+            assert_eq!((size.0 % 2, size.1 % 2), (0, 0));
+            // At most two pixels of rounding in either dimension.
+            let cross = (i64::from(size.0) * i64::from(screen.1) - i64::from(size.1) * i64::from(screen.0)).abs();
+            assert!(cross < 2 * i64::from(screen.0 + screen.1));
         }
     }
 

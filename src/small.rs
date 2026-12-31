@@ -2,6 +2,7 @@
 //! (`Crust.exe small`), so nothing of it stays in the memory of the recorder.
 
 use crate::buffer::{Packet, SECOND};
+use crate::config::VideoSize;
 use crate::mp4::set_video_attributes;
 use crate::toast::Look;
 use crate::{game, mp4, nvidia, sound, toast, video};
@@ -243,8 +244,8 @@ fn plan(room: u64, duration: i64, (width, height): (u32, u32), fps: u32, how: Ho
         1_800_000..5_000_000 => (720, 60),
         _ => (1080, 60),
     };
-    let (width, height) = if height > most_height { (width * most_height / height, most_height) } else { (width, height) };
-    Some(Plan { width: width / 2 * 2, height: height / 2 * 2, fps: fps.clamp(1, most_fps), video_bitrate, audio_rate })
+    let (width, height) = VideoSize::Height(most_height).dimensions((width, height));
+    Some(Plan { width, height, fps: fps.clamp(1, most_fps), video_bitrate, audio_rate })
 }
 
 fn shrink(clip: &Path, copy: &Path, room: u64, how: How) -> std::result::Result<(), String> {
@@ -435,6 +436,24 @@ mod tests {
         // Never made bigger.
         let p = plan(LIMIT, 10 * SECOND, (640, 360), 30, How::H264).unwrap();
         assert_eq!((p.width, p.height, p.fps), (640, 360, 30));
+    }
+
+    #[test]
+    fn discord_copies_keep_ultrawide_dimensions() {
+        for (how, expected) in [
+            (How::Nvidia, (2580, 1080)),
+            (How::Hevc, (2580, 1080)),
+            (How::H264, (1720, 720)),
+            (How::Cpu, (1720, 720)),
+        ] {
+            let p = plan(LIMIT, 60 * SECOND, (3440, 1440), 60, how).unwrap();
+            assert_eq!((p.width, p.height), expected);
+        }
+        // A native-width clip can exceed the encoder limit even after scaling to 1080 lines.
+        let wide = plan(LIMIT, 60 * SECOND, (7680, 2160), 60, How::Nvidia).unwrap();
+        assert_eq!((wide.width, wide.height), (3840, 1080));
+        let wide = plan(LIMIT, 60 * SECOND, (5120, 1080), 60, How::Nvidia).unwrap();
+        assert_eq!((wide.width, wide.height), (4096, 864));
     }
 
     #[test]

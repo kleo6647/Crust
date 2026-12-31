@@ -59,9 +59,7 @@ fn session(shared: &Shared, config: &Config, stop: &AtomicBool) -> Result<()> {
         let item: GraphicsCaptureItem =
             factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?.CreateForMonitor(monitor)?;
         let size = item.Size()?;
-        // H.264 needs even sizes.
-        let (width, height) =
-            config.video_size.unwrap_or((size.Width as u32 & !1, size.Height as u32 & !1));
+        let (width, height) = config.video_size.dimensions((size.Width as u32, size.Height as u32));
         let (fps, bitrate) = (config.fps, config.bitrate_mbps * 1_000_000);
 
         let winrt: IDirect3DDevice =
@@ -81,7 +79,8 @@ fn session(shared: &Shared, config: &Config, stop: &AtomicBool) -> Result<()> {
         let _ = capture.SetMinUpdateInterval(TimeSpan { duration: SECOND / fps as i64 / 2 });
         let _guard = CaptureGuard(&pool, &capture);
 
-        let mut converter = Converter::new(&device, &context, size.Width as u32, size.Height as u32, width, height, config.stretch)?;
+        let fill = config.video_size.fills_frame(config.stretch);
+        let mut converter = Converter::new(&device, &context, size.Width as u32, size.Height as u32, width, height, fill)?;
         let mut encoder = Encoder::new(&device, Settings { width, height, fps, bitrate, hevc: config.hevc })?;
         let (encoder_hevc, bitrate) = (encoder.hevc, encoder.bitrate);
         capture.StartCapture()?;
@@ -402,8 +401,63 @@ impl Drop for Timer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::VideoSize;
     use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_FULL, MFShutdown, MFStartup};
     use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+
+    /// Reads back a synthetic white frame; no screen or microphone is captured. Needs a GPU.
+    #[test]
+    #[ignore]
+    fn adaptive_ultrawide_frames_have_no_black_edges() {
+        unsafe {
+            let (device, context) = create_device().unwrap();
+            for (screen_width, screen_height) in [(3440, 1440), (2560, 1080)] {
+                let size = VideoSize::Height(720);
+                let (width, height) = size.dimensions((screen_width, screen_height));
+                // A saved stretch=off must not letterbox an adaptive size, even after rounding.
+                let mut converter = Converter::new(&device, &context, screen_width, screen_height, width, height, size.fills_frame(false)).unwrap();
+                let white = vec![0xFFFFFFFFu32; (screen_width * screen_height) as usize];
+                let data = D3D11_SUBRESOURCE_DATA {
+                    pSysMem: white.as_ptr() as _,
+                    SysMemPitch: screen_width * 4,
+                    ..Default::default()
+                };
+                let desc = D3D11_TEXTURE2D_DESC {
+                    Width: screen_width,
+                    Height: screen_height,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                    ..Default::default()
+                };
+                let mut source = None;
+                device.CreateTexture2D(&desc, Some(&data), Some(&mut source)).unwrap();
+                converter.set_input(&source.unwrap()).unwrap();
+                let target = crate::scale::texture(&device, [width, height], D3D11_BIND_RENDER_TARGET).unwrap();
+                converter.convert(&target, 0).unwrap();
+                let mut desc = D3D11_TEXTURE2D_DESC::default();
+                target.GetDesc(&mut desc);
+                desc.Usage = D3D11_USAGE_STAGING;
+                desc.BindFlags = 0;
+                desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+                let mut readback = None;
+                device.CreateTexture2D(&desc, None, Some(&mut readback)).unwrap();
+                let readback = readback.unwrap();
+                context.CopyResource(&readback, &target);
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                context.Map(&readback, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).unwrap();
+                let mut darkest = u8::MAX;
+                for y in 0..height as usize {
+                    let row = std::slice::from_raw_parts((mapped.pData as *const u8).add(y * mapped.RowPitch as usize), width as usize);
+                    darkest = darkest.min(*row.iter().min().unwrap());
+                }
+                context.Unmap(&readback, 0);
+                assert!(darkest > 200, "{screen_width}x{screen_height} -> {width}x{height}: black/padded pixel ({darkest})");
+            }
+        }
+    }
 
     /// Closing an encoder that was still working crashed the app. Needs a graphics card, so run it with
     /// `cargo test -- --ignored`.
