@@ -6,13 +6,13 @@ use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use windows::Win32::Foundation::{CloseHandle, ERROR_TIMEOUT, HANDLE, PROPERTYKEY, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::*;
-use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
+use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::Win32::System::Variant::VT_BLOB;
-use windows::Win32::Foundation::{ERROR_TIMEOUT, PROPERTYKEY};
 use windows::core::{GUID, HRESULT, HSTRING, Interface, Ref, Result, implement_decl};
 
 /// Sound is kept as 48 kHz stereo 16-bit.
@@ -30,15 +30,44 @@ pub static MUTED: AtomicBool = AtomicBool::new(false);
 
 const DRIFT: i64 = SECOND / 25;
 
+/// Largest plausible hardware timestamp lead. Anything beyond this is treated as a clock glitch.
+const MAX_OFFSET: i64 = SECOND / 2;
+/// How long a measured offset peak is kept before decaying if no newer packets confirm it.
+const OFFSET_WINDOW: i64 = 5 * SECOND;
+
 /// Some sound devices stamp packets up to 200 ms in the future, which would put sound behind the
 /// picture. A packet cannot end after it was read, so any excess is the device's offset.
+/// Keeps a two-window peak so legitimate constant offsets stay steady while one-off spikes recover.
 #[derive(Default)]
-struct Offset(i64);
+struct Offset {
+    window_start: Option<i64>,
+    prev_peak: i64,
+    current_peak: i64,
+}
 
 impl Offset {
     fn fix(&mut self, t: i64, frames: i64, now: i64) -> i64 {
-        self.0 = self.0.max(t + frames * SECOND / RATE - now);
-        t - self.0
+        match self.window_start {
+            None => self.window_start = Some(now),
+            Some(start) if now - start >= 2 * OFFSET_WINDOW || now < start => {
+                self.window_start = Some(now);
+                self.prev_peak = 0;
+                self.current_peak = 0;
+            }
+            Some(start) if now - start >= OFFSET_WINDOW => {
+                self.window_start = Some(now);
+                self.prev_peak = self.current_peak;
+                self.current_peak = 0;
+            }
+            Some(_) => {}
+        }
+        let duration = frames * SECOND / RATE;
+        let excess = t + duration - now;
+        if excess > MAX_OFFSET {
+            return now - duration;
+        }
+        self.current_peak = self.current_peak.max(excess);
+        t - self.prev_peak.max(self.current_peak)
     }
 }
 
@@ -87,10 +116,6 @@ pub fn run(shared: &Shared, config: &Config, stop: &AtomicBool, report: impl Fn(
     game.off = !config.pc_sound;
     game.game_only = config.game_only;
     let mut voice = config.mic.then(|| Track::new(eCapture, config.mic_device.clone()));
-    if config.pc_sound && config.game_only {
-        // A busy game must not make this late, see `wait`.
-        let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
-    }
     while !stop.load(Ordering::Relaxed) {
         game.wait();
         if let Some(e) = game.poll() {
@@ -194,16 +219,22 @@ impl Track {
         }
     }
 
-    /// Waits 100 ms. Windows keeps a second of sound, so collecting it rarely loses nothing and saves CPU,
-    /// but of a single app it only keeps 30 ms.
+    /// Waits up to 100 ms. Standard render devices hold a full second of audio, so sleeping 100 ms
+    /// saves CPU. Process loopback only buffers ~30 ms, so it wakes immediately on WASAPI's event.
     fn wait(&mut self) {
-        if self.game.is_none() {
+        let Some(event) = self.device.as_ref().and_then(|d| d.event.as_ref()).map(|e| e.0) else {
             return std::thread::sleep(Duration::from_millis(100));
-        }
-        for _ in 0..10 {
-            std::thread::sleep(Duration::from_millis(10));
+        };
+        let deadline = Instant::now() + Duration::from_millis(100);
+        while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+            let ms = left.as_millis().clamp(1, 100) as u32;
+            if unsafe { WaitForSingleObject(event, ms) } != WAIT_OBJECT_0 {
+                break;
+            }
             // `poll` gets the same error and handles it.
-            let _ = self.collect();
+            if self.collect().is_err() {
+                break;
+            }
         }
     }
 
@@ -307,16 +338,25 @@ fn short_name(name: &str) -> &str {
     name.strip_prefix("Microphone (").and_then(|n| n.strip_suffix(')')).unwrap_or(name)
 }
 
+struct EventHandle(HANDLE);
+
+impl Drop for EventHandle {
+    fn drop(&mut self) {
+        let _ = unsafe { CloseHandle(self.0) };
+    }
+}
+
 struct Device {
     client: IAudioClient,
     source: IAudioCaptureClient,
     id: String,
     offset: Offset,
+    event: Option<EventHandle>,
 }
 
 impl Device {
     fn open(device: &IMMDevice, id: String, kind: EDataFlow) -> Result<Self> {
-        Self::start(unsafe { device.Activate(CLSCTX_ALL, None)? }, id, kind == eRender)
+        Self::start(unsafe { device.Activate(CLSCTX_ALL, None)? }, id, kind == eRender, false)
     }
 
     /// Records one app and everything it started. Windows does this itself, so the app is not touched.
@@ -345,11 +385,11 @@ impl Device {
             let (mut result, mut client) = (HRESULT(0), None);
             work.GetActivateResult(&mut result, &mut client)?;
             result.ok()?;
-            Self::start(client.ok_or(ERROR_TIMEOUT)?.cast()?, id, true)
+            Self::start(client.ok_or(ERROR_TIMEOUT)?.cast()?, id, true, true)
         }
     }
 
-    fn start(client: IAudioClient, id: String, loopback: bool) -> Result<Self> {
+    fn start(client: IAudioClient, id: String, loopback: bool, event_driven: bool) -> Result<Self> {
         unsafe {
             let format = WAVEFORMATEX {
                 wFormatTag: 1, // PCM
@@ -360,13 +400,18 @@ impl Device {
                 wBitsPerSample: 16,
                 cbSize: 0,
             };
+            let event = if event_driven { Some(EventHandle(CreateEventW(None, false, false, None)?)) } else { None };
             // Loopback records what a speaker plays. A microphone is recorded directly.
             let loopback = if loopback { AUDCLNT_STREAMFLAGS_LOOPBACK } else { 0 };
-            let flags = loopback | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+            let callback = if event.is_some() { AUDCLNT_STREAMFLAGS_EVENTCALLBACK } else { 0 };
+            let flags = loopback | callback | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
             client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, SECOND, 0, &format, None)?;
+            if let Some(ev) = &event {
+                client.SetEventHandle(ev.0)?;
+            }
             let source = client.GetService()?;
             client.Start()?;
-            Ok(Device { client, source, id, offset: Offset::default() })
+            Ok(Device { client, source, id, offset: Offset::default(), event })
         }
     }
 
@@ -485,11 +530,16 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("crust-tones-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         let mut apps = [500.0f64, 800.0].map(|hz| {
+            use std::os::windows::process::CommandExt;
             let tone: Vec<i16> = (0..44_100 * 8).map(|i| ((i as f64 / 44_100.0 * hz * std::f64::consts::TAU).sin() * 200.0) as i16).collect();
             let file = folder.join(format!("{hz}.wav"));
             std::fs::write(&file, crate::sound::wav(&tone)).unwrap();
             let play = format!("(New-Object Media.SoundPlayer '{}').PlaySync()", file.display());
-            std::process::Command::new("powershell").args(["-NoProfile", "-Command", &play]).spawn().unwrap()
+            std::process::Command::new("powershell")
+                .args(["-NoProfile", "-Command", &play])
+                .creation_flags(windows::Win32::System::Threading::CREATE_NO_WINDOW.0)
+                .spawn()
+                .unwrap()
         });
         std::thread::sleep(Duration::from_secs(3));
         let record = |game: Option<Game>| {
@@ -552,6 +602,19 @@ mod tests {
         assert_eq!(o.fix(80 * MS, 480, 100 * MS), 80 * MS); // normal device, untouched
         assert_eq!(o.fix(300 * MS, 480, 110 * MS), 100 * MS); // 200 ms ahead
         assert_eq!(o.fix(310 * MS, 480, 130 * MS), 110 * MS); // same offset when read late
+    }
+
+    #[test]
+    fn offset_ignores_large_spikes_and_recovers_from_small_ones() {
+        let mut o = Offset::default();
+        // A 3-second glitch does not poison subsequent normal packets.
+        assert_eq!(o.fix(3_000 * MS, 480, 100 * MS), 90 * MS);
+        assert_eq!(o.fix(100 * MS, 480, 120 * MS), 100 * MS);
+
+        // A transient 200 ms spike decays after two windows of normal packets.
+        assert_eq!(o.fix(320 * MS, 480, 130 * MS), 120 * MS);
+        assert_eq!(o.fix(5_100 * MS, 480, 5_130 * MS), 4_900 * MS); // still held during previous window
+        assert_eq!(o.fix(10_200 * MS, 480, 10_230 * MS), 10_200 * MS); // recovered to 0
     }
 
     #[test]
