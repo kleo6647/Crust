@@ -7,7 +7,7 @@ use windows::Win32::Graphics::GdiPlus::{
     GdiplusStartup, GdiplusStartupInput, SmoothingModeAntiAlias,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::HiDpi::GetDpiForSystem;
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForSystem, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, Result, w};
@@ -68,7 +68,20 @@ unsafe fn run(entries: &[Entry], under: Option<RECT>) -> Result<Option<usize>> {
             let mut gdi_plus = 0;
             let input = GdiplusStartupInput { GdiplusVersion: 1, ..Default::default() };
             GdiplusStartup(&mut gdi_plus, &input, std::ptr::null_mut());
-            let dpi = GetDpiForSystem() as i32;
+            let mut anchor = POINT::default();
+            match under {
+                Some(b) => anchor = POINT { x: b.right - 1, y: b.bottom - 1 },
+                None => {
+                    let _ = GetCursorPos(&mut anchor);
+                }
+            }
+            let monitor = MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST);
+            let (mut x_dpi, mut y_dpi) = (0, 0);
+            let dpi = if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x_dpi, &mut y_dpi).is_ok() && x_dpi > 0 {
+                x_dpi as i32
+            } else {
+                GetDpiForSystem() as i32
+            };
             let font = CreateFontW(
                 -14 * dpi / 96, 0, 0, 0, FW_NORMAL.0 as i32, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, w!("Segoe UI"),
             );

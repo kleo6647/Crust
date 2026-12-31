@@ -11,7 +11,7 @@ use windows::Win32::Graphics::GdiPlus::{
     UnitPixel, WrapModeTileFlipXY,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::HiDpi::GetDpiForSystem;
+use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, Result, w};
@@ -86,7 +86,10 @@ unsafe fn run(release: &Release) -> Result<()> {
 
 unsafe fn talk(window: HWND, release: &Release, glass: bool) -> Result<()> {
     unsafe {
-        let dpi = GetDpiForSystem() as i32;
+        let mut dpi = match GetDpiForWindow(window) as i32 {
+            d if d > 0 => d,
+            _ => GetDpiForSystem() as i32,
+        };
         let mut hover = None;
         let mut buttons = present(window, dpi, release, hover, glass)?;
         let mut size = RECT::default();
@@ -137,6 +140,16 @@ unsafe fn talk(window: HWND, release: &Release, glass: bool) -> Result<()> {
                         crate::open_update();
                     }
                     return Ok(());
+                }
+                WM_DPICHANGED => {
+                    let next = (message.wParam.0 & 0xFFFF) as i32;
+                    if next > 0 {
+                        dpi = next;
+                    }
+                    let suggested = *(message.lParam.0 as *const RECT);
+                    let _ = SetWindowPos(window, None, suggested.left, suggested.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                    buttons = present(window, dpi, release, hover, glass)?;
+                    continue;
                 }
                 WM_PAINT => {
                     let _ = ValidateRect(Some(window), None);
