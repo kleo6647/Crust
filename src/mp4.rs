@@ -169,21 +169,46 @@ fn write_sound(writer: &IMFSinkWriter, track: u32, base: i64, p: &Packet) -> Res
     unsafe { writer.WriteSample(track, &sample((p.pts - base).max(0), duration, false, data)?) }
 }
 
-/// `<folder>\<kind> 2026-12-27 18-30-05.mp4`, with a number added if that name is taken.
-pub fn new_path(folder: &Path, kind: &str) -> std::io::Result<PathBuf> {
+/// `<folder>\<kind> 2026-12-27 18-30-05.<ext>`, with a number added if that name is taken.
+pub fn new_path_ext(folder: &Path, kind: &str, ext: &str) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(folder)?;
     let t = unsafe { GetLocalTime() };
     let name = format!(
         "{kind} {}-{:02}-{:02} {:02}-{:02}-{:02}",
         t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
     );
-    let mut path = folder.join(format!("{name}.mp4"));
+    let mut path = folder.join(format!("{name}.{ext}"));
     let mut n = 2;
     while path.exists() {
-        path = folder.join(format!("{name} ({n}).mp4"));
+        path = folder.join(format!("{name} ({n}).{ext}"));
         n += 1;
     }
     Ok(path)
+}
+
+/// `<folder>\<kind> 2026-12-27 18-30-05.mp4`, with a number added if that name is taken.
+pub fn new_path(folder: &Path, kind: &str) -> std::io::Result<PathBuf> {
+    new_path_ext(folder, kind, "mp4")
+}
+
+/// Trims an audio packet so it does not extend past `end`. Returns None if nothing remains.
+fn trim_packet_end(p: &Packet, end: i64) -> Option<Packet> {
+    if p.pts >= end {
+        return None;
+    }
+    let keep = ((end - p.pts) * RATE / SECOND * BLOCK) as usize;
+    let keep = keep.min(p.data.len()) / BLOCK as usize * BLOCK as usize;
+    if keep == 0 {
+        return None;
+    }
+    let data = if keep == p.data.len() { p.data.clone() } else { p.data[..keep].into() };
+    Some(Packet { pts: p.pts, key: p.key, data })
+}
+
+fn trim_sound_end(s: &Sound, end: i64) -> Option<Sound> {
+    let pc = trim_packet_end(&s.0, end)?;
+    let mic = s.1.as_ref().and_then(|m| trim_packet_end(m, end));
+    Some((pc, mic))
 }
 
 pub fn save_replay(folder: &Path, kind: &str, s: Snapshot) -> std::result::Result<PathBuf, String> {
@@ -195,6 +220,15 @@ pub fn save_replay(folder: &Path, kind: &str, s: Snapshot) -> std::result::Resul
             w.write_video(&v.load()?)?;
             while let Some(a) = audio.next_if(|a| a.0.pts <= v.pts) {
                 w.write_audio(a)?;
+            }
+        }
+        // Drain trailing audio that covers the final video frame without extending past the clip end.
+        if let Some(last) = s.video.last() {
+            let end = last.pts + SECOND / s.format.fps.max(1) as i64;
+            while let Some(a) = audio.next_if(|a| a.0.pts < end) {
+                if let Some(trimmed) = trim_sound_end(a, end) {
+                    w.write_audio(&trimmed)?;
+                }
             }
         }
         w.finish()
@@ -234,4 +268,32 @@ pub fn record(folder: &Path, kind: &str, events: Receiver<Event>) -> std::result
         w.finish().map_err(text)?;
     }
     Ok(files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MS: i64 = SECOND / 1000;
+
+    fn audio_packet(start_ms: i64, duration_ms: usize) -> Packet {
+        let bytes = duration_ms * (RATE / 1000) as usize * BLOCK as usize;
+        Packet { pts: start_ms * MS, key: false, data: vec![1u8; bytes].into() }
+    }
+
+    #[test]
+    fn trailing_audio_is_kept_up_to_clip_end() {
+        let end = 1020 * MS;
+        // Completely inside the final frame: kept untouched.
+        let inside = audio_packet(1005, 10);
+        assert_eq!(trim_packet_end(&inside, end).unwrap().data.len(), inside.data.len());
+        // Crosses the clip end: trimmed cleanly to 10 ms on a 4-byte block boundary.
+        let crossing = audio_packet(1010, 20);
+        let trimmed = trim_packet_end(&crossing, end).unwrap();
+        assert_eq!(trimmed.data.len(), 10 * 48 * 4);
+        assert_eq!(trimmed.data.len() % BLOCK as usize, 0);
+        // Starts at or after clip end: dropped.
+        assert!(trim_packet_end(&audio_packet(1020, 10), end).is_none());
+        assert!(trim_packet_end(&audio_packet(1030, 10), end).is_none());
+    }
 }
