@@ -18,10 +18,12 @@ use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::System::Ole::CF_HDROP;
-use windows::Win32::System::Threading::{BELOW_NORMAL_PRIORITY_CLASS, CreateMutexW, GetCurrentProcess, SetPriorityClass};
-use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_SYSTEM_AWARE, SetProcessDpiAwarenessContext};
+use windows::Win32::System::Threading::{
+    BELOW_NORMAL_PRIORITY_CLASS, CreateMutexW, GetCurrentProcess, PROCESS_MODE_BACKGROUND_BEGIN, PROCESS_MODE_BACKGROUND_END, SetPriorityClass,
+};
+use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, DPI_AWARENESS_CONTEXT_SYSTEM_AWARE, SetProcessDpiAwarenessContext};
 use windows::Win32::UI::Shell::DROPFILES;
-use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE};
+use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE};
 use windows::core::{HSTRING, Interface, Result, w};
 
 /// Free Discord accounts can send 20 MB per file since August 2026. A bit less, to be safe.
@@ -42,7 +44,9 @@ pub fn run(folder: &Path, volume: u32, clip: Option<PathBuf>) {
             return;
         }
         let _ = SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
-        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
+        if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).is_err() {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
+        }
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         single
     };
@@ -62,23 +66,35 @@ pub fn run(folder: &Path, volume: u32, clip: Option<PathBuf>) {
     let _ = toast.join();
 }
 
-/// Every video in the folder and the folders of the games in it, with the time it was last written.
-fn videos(folder: &Path) -> Vec<(SystemTime, PathBuf)> {
-    fn look(folder: &Path, deeper: bool, found: &mut Vec<(SystemTime, PathBuf)>) {
+/// Every file with `ext` in the folder and the folders of the games in it, with the time it was last written.
+fn files_with_ext(folder: &Path, ext: &str) -> Vec<(SystemTime, PathBuf)> {
+    fn look(folder: &Path, ext: &str, deeper: bool, found: &mut Vec<(SystemTime, PathBuf)>) {
         for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
             let (path, Ok(info)) = (entry.path(), entry.metadata()) else { continue };
             if info.is_dir() {
                 if deeper {
-                    look(&path, false, found);
+                    look(&path, ext, false, found);
                 }
-            } else if let (true, Ok(time)) = (path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4")), info.modified()) {
+            } else if let (true, Ok(time)) = (path.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext)), info.modified()) {
                 found.push((time, path));
             }
         }
     }
     let mut found = Vec::new();
-    look(folder, true, &mut found);
+    look(folder, ext, true, &mut found);
     found
+}
+
+/// Every video in the folder and the folders of the games in it, with the time it was last written.
+fn videos(folder: &Path) -> Vec<(SystemTime, PathBuf)> {
+    files_with_ext(folder, "mp4")
+}
+
+/// Every screenshot in the folder and the folders of the games in it, newest first.
+pub fn screenshots(folder: &Path) -> Vec<PathBuf> {
+    let mut found = files_with_ext(folder, "png");
+    found.sort();
+    found.into_iter().rev().map(|f| f.1).collect()
 }
 
 /// Where the Discord copy of a clip is, if there is one.
@@ -152,7 +168,7 @@ fn file_list(path: &Path) -> Vec<u8> {
     data
 }
 
-fn to_clipboard(path: &Path) -> Result<()> {
+pub fn to_clipboard(path: &Path) -> Result<()> {
     let data = file_list(path);
     unsafe {
         // The clipboard needs a window as its owner.
@@ -166,7 +182,10 @@ fn to_clipboard(path: &Path) -> Result<()> {
             std::thread::sleep(Duration::from_millis(50));
             opened = OpenClipboard(Some(owner));
         }
-        opened?;
+        if let Err(e) = opened {
+            let _ = DestroyWindow(owner);
+            return Err(e);
+        }
         let put = || -> Result<()> {
             EmptyClipboard()?;
             let memory = GlobalAlloc(GMEM_MOVEABLE, data.len())?;
@@ -178,6 +197,7 @@ fn to_clipboard(path: &Path) -> Result<()> {
         };
         let result = put();
         let _ = CloseClipboard();
+        let _ = DestroyWindow(owner);
         result
     }
 }
@@ -251,6 +271,33 @@ fn shrink(clip: &Path, copy: &Path, room: u64, how: How) -> std::result::Result<
     unsafe { shrink_file(clip, copy, room, how) }.map_err(|e| e.message().to_string())?.ok_or_else(|| {
         "This clip is too long for Discord. Pick one of up to 6 minutes.".to_string()
     })
+}
+
+/// Keeps CPU, disk I/O, and memory in Windows background mode while a fullscreen game is active.
+#[derive(Default)]
+struct BackgroundMode(bool);
+
+impl BackgroundMode {
+    fn set(&mut self, active: bool) {
+        if active == self.0 {
+            return;
+        }
+        unsafe {
+            let mode = if active { PROCESS_MODE_BACKGROUND_BEGIN } else { PROCESS_MODE_BACKGROUND_END };
+            if SetPriorityClass(GetCurrentProcess(), mode).is_ok() {
+                self.0 = active;
+            }
+            if !active {
+                let _ = SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
+            }
+        }
+    }
+}
+
+impl Drop for BackgroundMode {
+    fn drop(&mut self) {
+        self.set(false);
+    }
 }
 
 /// None when the clip is too long.
@@ -362,6 +409,7 @@ unsafe fn shrink_file(clip: &Path, copy: &Path, room: u64, how: How) -> Result<O
         let mut open = 1 + audio_out.is_some() as u32;
         let mut next = 0;
         let mut count = 0;
+        let mut background = BackgroundMode::default();
         let write = |p: Packet, decode: i64| -> Result<()> {
             let sample = mp4::sample(p.pts, frame, p.key, &p.data)?;
             sample.SetUINT64(&MFSampleExtension_DecodeTimestamp, decode as u64)?;
@@ -376,13 +424,14 @@ unsafe fn shrink_file(clip: &Path, copy: &Path, room: u64, how: How) -> Result<O
             }
             let Some(sample) = sample else { continue };
             if stream == video {
-                if let Some(device) = &device
-                    && count % 60 == 0
-                {
+                if count % 60 == 0 {
                     // The game goes first while it is being played, but that makes a copy take minutes.
                     // In another window the user is waiting for the copy.
-                    let priority = if game::current().is_some() { -7 } else { 0 };
-                    let _ = device.cast::<IDXGIDevice>()?.SetGPUThreadPriority(priority);
+                    let playing = game::current().is_some();
+                    background.set(playing);
+                    if let Some(device) = &device {
+                        let _ = device.cast::<IDXGIDevice>()?.SetGPUThreadPriority(if playing { -7 } else { 0 });
+                    }
                 }
                 count += 1;
                 // Leaves out frames for a lower frame rate. A quarter frame of slack keeps small time errors out.
@@ -442,11 +491,12 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("crust-small-{}", std::process::id()));
         std::fs::create_dir_all(folder.join("GAME")).unwrap();
         assert_eq!(newest(&folder), None);
-        for name in ["old.mp4", "GAME\\new.mp4", "GAME\\new Discord.mp4", "note.txt"] {
+        for name in ["old.mp4", "GAME\\new.mp4", "GAME\\new Discord.mp4", "GAME\\shot.png", "note.txt"] {
             std::fs::write(folder.join(name), "x").unwrap();
             std::thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(newest(&folder), Some(folder.join("GAME\\new.mp4")));
+        assert_eq!(screenshots(&folder), vec![folder.join("GAME\\shot.png")]);
         std::fs::remove_dir_all(&folder).unwrap();
     }
 
