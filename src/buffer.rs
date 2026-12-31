@@ -31,6 +31,10 @@ enum Data {
 }
 
 impl Frame {
+    pub fn on_drive(pts: i64, key: bool, place: Place) -> Self {
+        Frame { pts, key, data: Data::Drive(place) }
+    }
+
     pub fn load(&self) -> std::io::Result<Packet> {
         let data = match &self.data {
             Data::Memory(d) => d.clone(),
@@ -67,6 +71,8 @@ pub struct Buffer {
     /// Whether the microphone is kept apart.
     apart: bool,
     recorder: Option<Sender<Event>>,
+    /// Gets everything too, during a match that clips are made of.
+    keeper: Option<Sender<Event>>,
 }
 
 pub type Shared = Arc<Mutex<Buffer>>;
@@ -154,10 +160,10 @@ impl Buffer {
     }
 
     pub fn start_recording(&mut self, sender: Sender<Event>) {
-        self.recorder = Some(sender);
         if let Some(f) = self.format.clone() {
-            self.send(|| Event::Format(f, self.apart));
+            let _ = sender.send(Event::Format(f, self.apart));
         }
+        self.recorder = Some(sender);
     }
 
     /// Dropping the sender tells the recording thread to finish its file.
@@ -165,8 +171,20 @@ impl Buffer {
         self.recorder = None;
     }
 
-    fn send(&self, event: impl FnOnce() -> Event) {
-        if let Some(r) = &self.recorder {
+    /// Like a recording, next to the one of the user.
+    pub fn start_keeping(&mut self, sender: Sender<Event>) {
+        if let Some(f) = self.format.clone() {
+            let _ = sender.send(Event::Format(f, self.apart));
+        }
+        self.keeper = Some(sender);
+    }
+
+    pub fn stop_keeping(&mut self) {
+        self.keeper = None;
+    }
+
+    fn send(&self, event: impl Fn() -> Event) {
+        for r in [&self.recorder, &self.keeper].into_iter().flatten() {
             // Fails only when the recording thread died, and that thread reports its own error.
             let _ = r.send(event());
         }

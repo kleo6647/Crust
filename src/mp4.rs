@@ -3,6 +3,7 @@ use crate::buffer::{Event, Packet, SECOND, Snapshot, Sound, VideoFormat};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 use windows::Win32::Media::MediaFoundation::*;
+use windows::Win32::Foundation::SYSTEMTIME;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::core::{HSTRING, Result};
 
@@ -170,9 +171,8 @@ fn write_sound(writer: &IMFSinkWriter, track: u32, base: i64, p: &Packet) -> Res
 }
 
 /// `<folder>\<kind> 2026-12-27 18-30-05.mp4`, with a number added if that name is taken.
-pub fn new_path(folder: &Path, kind: &str) -> std::io::Result<PathBuf> {
+fn new_path(folder: &Path, kind: &str, t: SYSTEMTIME) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(folder)?;
-    let t = unsafe { GetLocalTime() };
     let name = format!(
         "{kind} {}-{:02}-{:02} {:02}-{:02}-{:02}",
         t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
@@ -187,7 +187,12 @@ pub fn new_path(folder: &Path, kind: &str) -> std::io::Result<PathBuf> {
 }
 
 pub fn save_replay(folder: &Path, kind: &str, s: Snapshot) -> std::result::Result<PathBuf, String> {
-    let path = new_path(folder, kind).map_err(|e| e.to_string())?;
+    save_clip(folder, kind, unsafe { GetLocalTime() }, s)
+}
+
+/// With the time it happened in its name.
+pub fn save_clip(folder: &Path, kind: &str, time: SYSTEMTIME, s: Snapshot) -> std::result::Result<PathBuf, String> {
+    let path = new_path(folder, kind, time).map_err(|e| e.to_string())?;
     let write = || -> Result<()> {
         let mut w = Mp4Writer::new(&path, &s.format, s.apart)?;
         let mut audio = s.audio.iter().peekable();
@@ -214,7 +219,7 @@ pub fn record(folder: &Path, kind: &str, events: Receiver<Event>) -> std::result
                 if let Some(w) = writer.take() {
                     w.finish().map_err(text)?;
                 }
-                let path = new_path(folder, kind).map_err(|e| e.to_string())?;
+                let path = new_path(folder, kind, unsafe { GetLocalTime() }).map_err(|e| e.to_string())?;
                 writer = Some(Mp4Writer::new(&path, &f, apart).map_err(text)?);
                 files.push(path);
             }

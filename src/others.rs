@@ -79,6 +79,10 @@ fn processes(apps: &[&str]) -> Vec<u32> {
     programs().into_iter().filter(|(_, name)| files.iter().any(|f| *f == name)).map(|p| p.0).collect()
 }
 
+pub fn is_running(file: &str) -> bool {
+    programs().iter().any(|(_, name)| name == file)
+}
+
 /// Every running program: its id and its file name in lowercase.
 fn programs() -> Vec<(u32, String)> {
     let mut all = Vec::new();

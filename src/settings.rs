@@ -69,9 +69,10 @@ const INSET: i32 = 14;
 /// Rows that belong together: their title, and where the first one starts and each one ends.
 type Group = (&'static str, &'static [i32]);
 /// Every page: its name and its groups.
-const PAGES: [(&str, &[Group]); 6] = [
+const PAGES: [(&str, &[Group]); 7] = [
     ("Recording", &[("Replay", &[84, 146]), ("Video", &[180, 258, 298, 338, 378, 418, 458])]),
     ("Clips", &[]),
+    ("Auto clipping", &[("Auto clips", &[84, 120, 156, 192, 228, 264, 300, 336, 372, 408, 444])]),
     ("Sound", &[("Game", &[84, 124]), ("Microphone", &[158, 198, 238, 300, 340]), ("Crust", &[374, 436])]),
     ("Hotkeys", &[("Clips", &[84, 124, 164, 204]), ("Crust", &[238, 278])]),
     ("App", &[("Start", &[84, 124, 164]), ("Files", &[198, 238, 278]), ("Performance", &[312, 352]), ("Update", &[386, 426])]),
@@ -79,12 +80,13 @@ const PAGES: [(&str, &[Group]); 6] = [
 ];
 const RECORDING: usize = 0;
 const CLIPS: usize = 1;
-const SOUND: usize = 2;
-const HOTKEYS: usize = 3;
-const APP: usize = 4;
-const HELP: usize = 5;
+const AUTO_CLIPPING: usize = 2;
+const SOUND: usize = 3;
+const HOTKEYS: usize = 4;
+const APP: usize = 5;
+const HELP: usize = 6;
 /// Controls with this are on every page.
-const ALL: usize = 6;
+const ALL: usize = 7;
 /// The narrowest a clip's card gets, the space between two and the room under the picture.
 const CARD: i32 = 170;
 const GAP: i32 = 14;
@@ -139,6 +141,17 @@ enum Item {
     DiscordKey,
     Startup,
     Auto,
+    /// Clips of VALORANT, and what they are made of.
+    AutoClips,
+    InDeathmatch,
+    Kills,
+    Clutch,
+    Knife,
+    FirstBlood,
+    Thrifty,
+    Flawless,
+    Death,
+    Assist,
     Browse,
     Storage,
     /// Closes other recorders.
@@ -165,13 +178,14 @@ enum Item {
 use Item::*;
 
 /// Every control, its page and its clickable area (left, top, right, bottom), in Tab order.
-const ITEMS: [(Item, usize, [i32; 4]); 37] = [
+const ITEMS: [(Item, usize, [i32; 4]); 48] = [
     (Page(RECORDING), ALL, [10, 64, 158, 100]),
     (Page(CLIPS), ALL, [10, 102, 158, 138]),
-    (Page(SOUND), ALL, [10, 140, 158, 176]),
-    (Page(HOTKEYS), ALL, [10, 178, 158, 214]),
-    (Page(APP), ALL, [10, 216, 158, 252]),
-    (Page(HELP), ALL, [10, 254, 158, 290]),
+    (Page(AUTO_CLIPPING), ALL, [10, 140, 158, 176]),
+    (Page(SOUND), ALL, [10, 178, 158, 214]),
+    (Page(HOTKEYS), ALL, [10, 216, 158, 252]),
+    (Page(APP), ALL, [10, 254, 158, 290]),
+    (Page(HELP), ALL, [10, 292, 158, 328]),
     (Length, RECORDING, [206, 118, 586, 142]),
     (Bitrate, RECORDING, [206, 232, 586, 256]),
     (Quality, RECORDING, [426, 264, 586, 292]),
@@ -179,6 +193,16 @@ const ITEMS: [(Item, usize, [i32; 4]); 37] = [
     (Rate, RECORDING, [426, 344, 586, 372]),
     (Stretch, RECORDING, [550, 384, 586, 412]),
     (Hevc, RECORDING, [550, 424, 586, 452]),
+    (AutoClips, AUTO_CLIPPING, [550, 88, 586, 116]),
+    (InDeathmatch, AUTO_CLIPPING, [550, 124, 586, 152]),
+    (Kills, AUTO_CLIPPING, [426, 160, 586, 188]),
+    (Clutch, AUTO_CLIPPING, [550, 196, 586, 224]),
+    (Knife, AUTO_CLIPPING, [550, 232, 586, 260]),
+    (FirstBlood, AUTO_CLIPPING, [550, 268, 586, 296]),
+    (Thrifty, AUTO_CLIPPING, [550, 304, 586, 332]),
+    (Flawless, AUTO_CLIPPING, [550, 340, 586, 368]),
+    (Death, AUTO_CLIPPING, [550, 376, 586, 404]),
+    (Assist, AUTO_CLIPPING, [550, 412, 586, 440]),
     (GameOnly, SOUND, [550, 90, 586, 118]),
     (Mic, SOUND, [550, 164, 586, 192]),
     (MicDevice, SOUND, [316, 204, 586, 232]),
@@ -232,6 +256,16 @@ fn about(item: Item) -> Option<&'static str> {
         Log => "What Crust did and what went wrong, with the time. Good to add when you report a bug.",
         Recorders => "Quits Medal, OBS and Overwolf (Outplayed), because two recorders at once cost more FPS. Finish your recordings in them first.",
         Auto => "Turns Crust on when a game opens, and off when it closes.",
+        AutoClips => "Keeps each match on your drive, asks Riot for its kills when it ends, and saves the best moments. Needs up to 10 GB free during a match.",
+        InDeathmatch => "Also clips Deathmatch, Team Deathmatch and Escalation. Only kills count there: ones less than 10 seconds apart belong together.",
+        Kills => "How many kills you need in one round for a clip.",
+        Clutch => "Rounds you win as the last one alive.",
+        Knife => "Kills with your knife.",
+        FirstBlood => "When you get the first kill of a round.",
+        Thrifty => "Rounds your team wins with much cheaper weapons, if you stay alive.",
+        Flawless => "Rounds your team wins without losing anyone.",
+        Death => "Every time you die.",
+        Assist => "Every time you help with a kill.",
         _ => return None,
     })
 }
@@ -356,6 +390,12 @@ impl Draft {
             }
             Startup => c.autostart = !c.autostart,
             Auto => c.auto_on_off = !c.auto_on_off,
+            AutoClips => c.valorant = !c.valorant,
+            Kills if c.valorant => c.moments.kills = nudge(c.moments.kills, 1).min(5),
+            InDeathmatch | Clutch | Knife | FirstBlood | Thrifty | Flawless | Death | Assist if c.valorant => {
+                let moment = moment(&mut c.moments, item);
+                *moment = !*moment;
+            }
             MicDevice if c.mic => {
                 // The first choice is the one chosen in Windows.
                 let at = self.microphones.iter().position(|m| m.0 == c.mic_device).map_or(0, |n| n + 1);
@@ -407,6 +447,7 @@ impl Draft {
                 QUALITIES.iter().find(|q| q.0 == c.bitrate_mbps).map_or("Custom", |q| q.1).into()
             }
             Rate => format!("{} FPS", c.fps),
+            Kills => ["Off", "Every kill", "2K and up", "3K and up", "4K and up", "Ace only"][c.moments.kills as usize].into(),
             Storage => if c.drive { "Drive" } else { "RAM" }.into(),
             Resolution => size_name(c.video_size),
             SaveKey => c.save_key.text.clone(),
@@ -415,6 +456,20 @@ impl Draft {
             DiscordKey => c.discord_key.text.clone(),
             _ => String::new(),
         }
+    }
+}
+
+/// The switch of a moment in VALORANT.
+fn moment(m: &mut config::Moments, item: Item) -> &mut bool {
+    match item {
+        InDeathmatch => &mut m.deathmatch,
+        Clutch => &mut m.clutch,
+        Knife => &mut m.knife,
+        FirstBlood => &mut m.first_blood,
+        Thrifty => &mut m.thrifty,
+        Flawless => &mut m.flawless,
+        Death => &mut m.death,
+        _ => &mut m.assist,
     }
 }
 
@@ -437,7 +492,7 @@ fn name_and_time(name: &str, today: (i32, i32, i32)) -> Option<(&str, String)> {
 }
 
 /// Counts days, so two dates can be compared.
-fn days((year, month, day): (i32, i32, i32)) -> i32 {
+pub fn days((year, month, day): (i32, i32, i32)) -> i32 {
     // Years start in March here, so a leap day is the last one.
     let (y, m) = if month > 2 { (year, month - 3) } else { (year - 1, month + 9) };
     365 * y + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 + day
@@ -865,7 +920,11 @@ impl Painter<'_> {
 
     fn stepper(&self, item: Item, name: &str, draft: &Draft) {
         let [l, t, r, b] = self.at.area(item);
-        let usable = item != MicDevice || draft.config.mic;
+        let usable = match item {
+            MicDevice => draft.config.mic,
+            Kills => draft.config.valorant,
+            _ => true,
+        };
         let rgb = if usable { TEXT } else { DIM };
         let arrows = if !usable { TRACK } else if self.hover(item) { WHITE } else { DIM };
         self.name(item, name, rgb);
@@ -1086,6 +1145,13 @@ impl Painter<'_> {
                     GdipFillPolygon(self.graphics, brush as _, points.as_ptr(), 3, FillModeAlternate);
                     GdipDrawPolygon(self.graphics, pen, points.as_ptr(), 3);
                 }
+                AUTO_CLIPPING => {
+                    // A crosshair.
+                    circle(12.0, 12.0, 6.5);
+                    for [x1, y1, x2, y2] in [[12.0, 3.5, 12.0, 8.5], [12.0, 15.5, 12.0, 20.5], [3.5, 12.0, 8.5, 12.0], [15.5, 12.0, 20.5, 12.0]] {
+                        line(x1, y1, x2, y2);
+                    }
+                }
                 SOUND => {
                     for (x, half) in [(4.5, 1.7), (8.25, 4.5), (12.0, 7.2), (15.75, 3.7), (19.5, 1.7)] {
                         line(x, 12.0 - half, x, 12.0 + half);
@@ -1196,6 +1262,15 @@ impl Painter<'_> {
                 let usable = draft.config.video_size.is_some();
                 self.switch(Stretch, "Stretch to fill", usable, usable && draft.config.stretch);
                 self.switch(Hevc, "Smaller video (HEVC)", true, draft.config.hevc);
+            }
+            AUTO_CLIPPING => {
+                let on = draft.config.valorant;
+                self.switch(AutoClips, "Clip my best moments", true, on);
+                self.stepper(Kills, "Kills in a round", &draft);
+                let names = [(InDeathmatch, "Deathmatch too"), (Clutch, "Clutch"), (Knife, "Knife kill"), (FirstBlood, "First blood"), (Thrifty, "Thrifty"), (Flawless, "Flawless"), (Death, "Death"), (Assist, "Assist")];
+                for (item, name) in names {
+                    self.switch(item, name, on, on && *moment(&mut draft.config.moments.clone(), item));
+                }
             }
             SOUND => {
                 self.switch(GameOnly, "Game sound only", true, draft.config.game_only);
@@ -1610,7 +1685,7 @@ impl Form {
                 self.draft.borrow_mut().slide(item, x, track);
                 unsafe { SetCapture(self.window) };
             }
-            Some((item @ (Quality | Resolution | Rate | Storage | MicDevice), [l, _, r, _])) => {
+            Some((item @ (Quality | Resolution | Rate | Storage | MicDevice | Kills), [l, _, r, _])) => {
                 self.draft.borrow_mut().step(item, x > (l + r) / 2);
             }
             Some((item, _)) => self.press(item),
@@ -1765,10 +1840,10 @@ impl Form {
                     self.scroll_to(layout.scroll + by);
                 }
             }
-            (VK_LEFT | VK_RIGHT, Some(item @ (Length | Quality | Resolution | Rate | Bitrate | MicVolume | OwnVolume | MicDevice | Storage))) => {
+            (VK_LEFT | VK_RIGHT, Some(item @ (Length | Quality | Resolution | Rate | Bitrate | MicVolume | OwnVolume | MicDevice | Storage | Kills))) => {
                 self.draft.borrow_mut().step(item, vk == VK_RIGHT)
             }
-            (VK_SPACE | VK_RETURN, Some(item @ (Page(_) | Stretch | Hevc | GameOnly | Mic | MicFile | Startup | Auto | SaveKey | RecordKey | OnOffKey | DiscordKey | Browse | Recorders | Update | Report | Log | Play(_) | ForDiscord(_) | Delete(_) | DeleteCopy(_) | Folder | Cancel | Minimize | Maximize | Close | Save))) => {
+            (VK_SPACE | VK_RETURN, Some(item @ (Page(_) | Stretch | Hevc | GameOnly | Mic | MicFile | Startup | Auto | AutoClips | InDeathmatch | Clutch | Knife | FirstBlood | Thrifty | Flawless | Death | Assist | SaveKey | RecordKey | OnOffKey | DiscordKey | Browse | Recorders | Update | Report | Log | Play(_) | ForDiscord(_) | Delete(_) | DeleteCopy(_) | Folder | Cancel | Minimize | Maximize | Close | Save))) => {
                 return self.press(item);
             }
             (VK_RETURN, _) => return self.save(),
@@ -2054,7 +2129,7 @@ mod tests {
     fn every_setting_is_explained_at_its_own_name() {
         for (width, height) in [MIN, (WIDTH, HEIGHT), (1400, 900)] {
             let at = Layout { width, height, scroll: 0, footer: false };
-            for page in [RECORDING, SOUND, HOTKEYS, APP, HELP] {
+            for page in [RECORDING, AUTO_CLIPPING, SOUND, HOTKEYS, APP, HELP] {
                 let items: Vec<_> = ITEMS.iter().filter(|(i, p, _)| *p == page && *i != Update).map(|i| i.0).collect();
                 let areas: Vec<_> = items.iter().flat_map(|i| [at.name_area(*i), at.area(*i)]).collect();
                 assert!(items.iter().all(|i| about(*i).is_some()));
@@ -2105,6 +2180,8 @@ mod tests {
             discord_key: key(0x76),
             autostart: false,
             auto_on_off: false,
+            valorant: false,
+            moments: config::Moments { kills: 3, clutch: true, knife: true, first_blood: false, thrifty: true, flawless: false, death: false, assist: false, deathmatch: false },
             output: "X:\\clips".into(),
             window_size: (620, 528),
         })
@@ -2122,6 +2199,21 @@ mod tests {
             d.step(Rate, true);
         }
         assert_eq!(d.config.fps, 144);
+    }
+
+    #[test]
+    fn moments_need_auto_clips_on() {
+        let mut d = draft();
+        d.step(Kills, true);
+        d.step(Death, true);
+        assert_eq!((d.config.moments.kills, d.config.moments.death), (3, false));
+        d.step(AutoClips, true);
+        d.step(Death, true);
+        assert!(d.config.moments.death && !d.config.moments.assist);
+        for (up, name) in [(true, "Ace only"), (false, "Off")] {
+            (0..6).for_each(|_| d.step(Kills, up));
+            assert_eq!(d.label(Kills), name);
+        }
     }
 
     #[test]

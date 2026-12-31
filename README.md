@@ -22,7 +22,7 @@
 
 <br>
 
-One small file, no account, no ads, no watermark, and it only goes online to look for a new version.
+One small file, no account, no ads, no watermark, and it only goes online to look for a new version, and to ask Riot about your match if you turn on clips for VALORANT.
 
 **Lighter on RAM and CPU than NVIDIA's instant replay, Medal and Outplayed**, going by [these numbers](#compared-with-other-recorders).
 
@@ -66,6 +66,7 @@ To remove Crust, turn off *Start with Windows* in the settings, quit it and dele
 
 - **Instant replay** of the last 5 seconds to 20 minutes, kept in RAM or on your drive
 - **Recording** for as long as you like
+- **Auto clips for VALORANT**: your aces, clutches, knife kills and more are saved after each match
 - **Up to 4K and 144 FPS**, if your graphics card can keep up
 - **Game sound**, and the microphone you pick if you want it
 - **Game sound only**: leaves voice chat apps and music out of the clip while a game is running
@@ -85,6 +86,16 @@ To remove Crust, turn off *Start with Windows* in the settings, quit it and dele
 | Ctrl+F7 | Copy the last clip for Discord |
 
 You can change all of them in the settings. Click the Crust icon near the clock to open them, or right-click it for the menu.
+
+## Auto clips for VALORANT
+
+Turn on *Clip my best moments* on the *Auto clipping* page of the settings, and pick what you want: kills in a round (from every kill to aces only), clutches, knife kills, first bloods, thrifty and flawless rounds, deaths and assists. Crust has to be on during the match. The clips are saved about a minute after it ends.
+
+- Crust reads the log file VALORANT writes, to know when a match and its rounds start. It does not touch the game itself.
+- It keeps the video of the match on your drive until the clips are made: about 6 GB for 40 minutes at 20 Mbps. It stops when less than 5 GB is free.
+- After the match it asks Riot for the kills, with the sign-in of the Riot Client on your PC. That sign-in only goes to Riot and is never saved. Riot has no official way to do this for apps like Crust, so it can stop working after an update of the game, and using it is up to you.
+- It works in every mode with rounds, like Competitive, Unrated and Swiftplay.
+- Deathmatch, Team Deathmatch and Escalation are left out, unless you turn on *Deathmatch too*. They have no rounds, so kills less than 10 seconds apart count together there. Stay until the end of the match.
 
 ## How light is it?
 
