@@ -22,7 +22,7 @@ use windows::Win32::Graphics::GdiPlus::{
 use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetLocalTime;
-use windows::Win32::UI::HiDpi::GetDpiForSystem;
+use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -71,22 +71,24 @@ const INSET: i32 = 14;
 /// Rows that belong together: their title, and where the first one starts and each one ends.
 type Group = (&'static str, &'static [i32]);
 /// Every page: its name and its groups.
-const PAGES: [(&str, &[Group]); 6] = [
+const PAGES: [(&str, &[Group]); 7] = [
     ("Recording", &[("Replay", &[84, 146]), ("Video", &[180, 258, 298, 338, 378, 418, 458, 498, 538])]),
     ("Clips", &[]),
+    ("Screenshots", &[]),
     ("Sound", &[("PC", &[84, 124, 186]), ("Microphone", &[220, 260, 300, 362, 402]), ("Crust", &[436, 498])]),
-    ("Hotkeys", &[("Clips", &[84, 124, 164, 204, 244]), ("Crust", &[278, 318])]),
-    ("App", &[("Start", &[84, 124, 164]), ("Files", &[198, 238, 278, 318]), ("Performance", &[352, 392]), ("Update", &[426, 466])]),
+    ("Hotkeys", &[("Clips", &[84, 124, 164, 204, 244, 284]), ("Crust", &[318, 358])]),
+    ("App", &[("Start", &[84, 124, 164]), ("Files", &[198, 238, 278, 318]), ("Performance", &[352, 392]), ("Update", &[426, 466, 506])]),
     ("Help", &[("Found a problem?", &[84, 124, 164]), ("Support", &[198, 238])]),
 ];
 const RECORDING: usize = 0;
 const CLIPS: usize = 1;
-const SOUND: usize = 2;
-const HOTKEYS: usize = 3;
-const APP: usize = 4;
-const HELP: usize = 5;
+const SCREENSHOTS: usize = 2;
+const SOUND: usize = 3;
+const HOTKEYS: usize = 4;
+const APP: usize = 5;
+const HELP: usize = 6;
 /// Controls with this are on every page.
-const ALL: usize = 6;
+const ALL: usize = 7;
 /// The narrowest a clip's card gets, the space between two and the room under the picture.
 const CARD: i32 = 170;
 const GAP: i32 = 14;
@@ -109,7 +111,8 @@ const ICON: usize = 4;
 const BITRATES: std::ops::RangeInclusive<u32> = 1..=150;
 const QUALITIES: [(u32, &str); 5] =
     [(5, "Very low"), (10, "Low"), (20, "Medium"), (28, "High"), (50, "Very high")];
-const RATES: [u32; 6] = [30, 45, 50, 60, 120, 144];
+/// None matches the captured monitor's refresh rate.
+const RATES: [Option<u32>; 7] = [None, Some(30), Some(45), Some(50), Some(60), Some(120), Some(144)];
 /// None is the game's own size.
 const SIZES: [Option<(u32, u32)>; 5] =
     [None, Some((1280, 720)), Some((1920, 1080)), Some((2560, 1440)), Some((3840, 2160))];
@@ -142,6 +145,7 @@ enum Item {
     RecordKey,
     OnOffKey,
     DiscordKey,
+    ScreenshotKey,
     MicKey,
     Startup,
     Auto,
@@ -150,6 +154,8 @@ enum Item {
     Storage,
     /// Closes other recorders.
     Recorders,
+    /// Checks GitHub for updates automatically.
+    AutoUpdate,
     /// Looks for a new version, then installs it.
     Update,
     /// Opens the page to report a bug.
@@ -166,6 +172,7 @@ enum Item {
     Delete(usize),
     /// Moves only the Discord copy of a clip there.
     DeleteCopy(usize),
+    ClipFilter,
     Folder,
     Save,
     Cancel,
@@ -174,13 +181,14 @@ enum Item {
 use Item::*;
 
 /// Every control, its page and its clickable area (left, top, right, bottom), in Tab order.
-const ITEMS: [(Item, usize, [i32; 4]); 43] = [
+const ITEMS: [(Item, usize, [i32; 4]); 47] = [
     (Page(RECORDING), ALL, [10, 64, 158, 100]),
     (Page(CLIPS), ALL, [10, 102, 158, 138]),
-    (Page(SOUND), ALL, [10, 140, 158, 176]),
-    (Page(HOTKEYS), ALL, [10, 178, 158, 214]),
-    (Page(APP), ALL, [10, 216, 158, 252]),
-    (Page(HELP), ALL, [10, 254, 158, 290]),
+    (Page(SCREENSHOTS), ALL, [10, 140, 158, 176]),
+    (Page(SOUND), ALL, [10, 178, 158, 214]),
+    (Page(HOTKEYS), ALL, [10, 216, 158, 252]),
+    (Page(APP), ALL, [10, 254, 158, 290]),
+    (Page(HELP), ALL, [10, 292, 158, 328]),
     (Length, RECORDING, [206, 118, 586, 142]),
     (Bitrate, RECORDING, [206, 232, 586, 256]),
     (Quality, RECORDING, [426, 264, 586, 292]),
@@ -201,17 +209,20 @@ const ITEMS: [(Item, usize, [i32; 4]); 43] = [
     (SaveKey, HOTKEYS, [446, 130, 586, 158]),
     (MicKey, HOTKEYS, [446, 170, 586, 198]),
     (DiscordKey, HOTKEYS, [446, 210, 586, 238]),
-    (OnOffKey, HOTKEYS, [446, 284, 586, 312]),
+    (ScreenshotKey, HOTKEYS, [446, 250, 586, 278]),
+    (OnOffKey, HOTKEYS, [446, 324, 586, 352]),
     (Startup, APP, [426, 90, 586, 118]),
     (Auto, APP, [550, 130, 586, 158]),
     (Browse, APP, [316, 204, 586, 232]),
     (DesktopFolder, APP, [550, 244, 586, 272]),
     (Storage, APP, [426, 284, 586, 312]),
     (Recorders, APP, [446, 358, 586, 386]),
-    (Update, APP, [446, 432, 586, 460]),
+    (AutoUpdate, APP, [550, 432, 586, 460]),
+    (Update, APP, [446, 472, 586, 500]),
     (Report, HELP, [446, 90, 586, 118]),
     (Log, HELP, [446, 130, 586, 158]),
     (Donate, HELP, [446, 204, 586, 232]),
+    (ClipFilter, CLIPS, [248, 14, 390, 42]),
     (Folder, CLIPS, [398, 14, 488, 42]),
     (Save, ALL, [508, 556, 600, 588]),
     (Cancel, ALL, [420, 556, 500, 588]),
@@ -226,9 +237,9 @@ fn about(item: Item) -> Option<&'static str> {
         Length => "How much of your game is saved when you press the save key. Longer takes more room.",
         Bitrate => "Higher looks sharper, but makes bigger files and takes more room.",
         Quality => "Quick choices for the bit rate above.",
-        Monitor => "The monitor that is recorded. Main monitor is the one chosen in Windows.",
+        Monitor => "What to record. Main monitor is chosen in Windows, Active game follows your game's monitor, Game window captures only the game window.",
         Resolution => "The size of the video. In-game keeps the size your game runs at.",
-        Rate => "How smooth the video is, in pictures a second. 60 is good for most games.",
+        Rate => "How smooth the video is, in pictures a second. Match Hz syncs to your monitor's refresh rate.",
         Stretch => "Stretches the picture over the whole video, so there are no black bars.",
         Hevc => "Files are about a third smaller. Some players and editors can't open them.",
         Mouse => "Shows the mouse in your clips. Turn it off if the mouse disappears in an old game.",
@@ -243,6 +254,7 @@ fn about(item: Item) -> Option<&'static str> {
         RecordKey => "Records everything from the first press until you press it again.",
         SaveKey => "Saves what just happened, as far back as the replay length.",
         DiscordKey => "Makes a copy under 20 MB of your newest clip. Paste it in Discord with Ctrl+V.",
+        ScreenshotKey => "Saves a PNG screenshot of what Crust is currently capturing.",
         MicKey => "Leaves your voice out of your clips until you press it again. Works while Record microphone is on, on the Sound page.",
         OnOffKey => "Turns Crust itself on or off. It only keeps a replay while it is on.",
         Browse => "The folder for your clips. Click it to pick another one.",
@@ -252,6 +264,7 @@ fn about(item: Item) -> Option<&'static str> {
         Log => "What Crust did and what went wrong, with the time. Good to add when you report a bug.",
         Donate => "Opens our Ko-fi page in your browser. Crust is free and stays free, so only if you want to.",
         Recorders => "Quits Medal, OBS and Overwolf (Outplayed), because two recorders at once cost more FPS. Finish your recordings in them first.",
+        AutoUpdate => "Looks for new versions on GitHub at startup and once a day. Never checks while a game is running.",
         Auto => "Turns Crust on when a game opens, and off when it closes.",
         _ => return None,
     })
@@ -357,19 +370,40 @@ impl Draft {
     /// What a list has to choose from, as ids and names, and the id it is now. The one chosen in Windows has no id.
     fn choices(&self, item: Item) -> (Vec<(String, String)>, String) {
         let c = &self.config;
-        let (first, list, current) = match item {
-            Rate => return (RATES.map(|n| (n.to_string(), format!("{n} FPS"))).into(), c.fps.to_string()),
-            Monitor => ("Main monitor", &self.monitors, &c.monitor),
-            _ => ("Windows default", &self.microphones, &c.mic_device),
-        };
-        let mut all = vec![(String::new(), first.to_string())];
-        all.extend(list.iter().cloned());
-        (all, current.clone())
+        match item {
+            Rate => {
+                let all = RATES
+                    .into_iter()
+                    .map(|r| match r {
+                        None => ("auto".into(), "Match Hz".into()),
+                        Some(n) => (n.to_string(), format!("{n} FPS")),
+                    })
+                    .collect();
+                let current = c.fps.map_or_else(|| "auto".into(), |n| n.to_string());
+                (all, current)
+            }
+            Monitor => {
+                let mut all = vec![
+                    (String::new(), "Main monitor".into()),
+                    ("auto".into(), "Active game".into()),
+                    ("game".into(), "Game window".into()),
+                ];
+                all.extend(self.monitors.iter().cloned());
+                (all, c.monitor.clone())
+            }
+            _ => {
+                let mut all = vec![(String::new(), "Windows default".into())];
+                all.extend(self.microphones.iter().cloned());
+                (all, c.mic_device.clone())
+            }
+        }
     }
 
     fn choose(&mut self, item: Item, id: &str) {
         match item {
-            Rate => self.config.fps = id.parse().unwrap_or(self.config.fps),
+            Rate => {
+                self.config.fps = if id.eq_ignore_ascii_case("auto") { None } else { id.parse().ok().or(self.config.fps) };
+            }
             Monitor => self.config.monitor = id.into(),
             _ => self.config.mic_device = id.into(),
         }
@@ -410,8 +444,13 @@ impl Draft {
                 c.pc_volume = nudge(c.pc_volume, 5).clamp(*config::PC_VOLUMES.start(), *config::PC_VOLUMES.end())
             }
             Auto => c.auto_on_off = !c.auto_on_off,
+            AutoUpdate => c.auto_update = !c.auto_update,
             MicDevice if c.mic => c.mic_device = next_device(&self.microphones, &c.mic_device, up),
-            Monitor => c.monitor = next_device(&self.monitors, &c.monitor, up),
+            Monitor => {
+                let mut all = vec![("auto".into(), "Active game".into()), ("game".into(), "Game window".into())];
+                all.extend(self.monitors.iter().cloned());
+                c.monitor = next_device(&all, &c.monitor, up);
+            }
             MicVolume if c.mic => {
                 c.mic_volume = nudge(c.mic_volume, 5).clamp(*config::MIC_VOLUMES.start(), *config::MIC_VOLUMES.end())
             }
@@ -453,6 +492,8 @@ impl Draft {
             MicDevice if c.mic_device.is_empty() => "Windows default".into(),
             MicDevice => device_name(&self.microphones, &c.mic_device),
             Monitor if c.monitor.is_empty() => "Main monitor".into(),
+            Monitor if c.monitor.eq_ignore_ascii_case("auto") => "Active game".into(),
+            Monitor if c.monitor.eq_ignore_ascii_case("game") => "Game window".into(),
             Monitor => device_name(&self.monitors, &c.monitor),
             MicVolume => format!("{}%", c.mic_volume),
             PcVolume => format!("{}%", c.pc_volume),
@@ -462,7 +503,7 @@ impl Draft {
             Quality => {
                 QUALITIES.iter().find(|q| q.0 == c.bitrate_mbps).map_or("Custom", |q| q.1).into()
             }
-            Rate => format!("{} FPS", c.fps),
+            Rate => c.fps.map_or_else(|| "Match Hz".into(), |n| format!("{n} FPS")),
             PcSound => ["Everything", "Game only", "Off"][pc_sound(c)].into(),
             Storage => if c.drive { "Drive" } else { "RAM" }.into(),
             Resolution => size_name(c.video_size),
@@ -470,6 +511,7 @@ impl Draft {
             RecordKey => c.record_key.text.clone(),
             OnOffKey => c.on_off_key.text.clone(),
             DiscordKey => c.discord_key.text.clone(),
+            ScreenshotKey => c.screenshot_key.text.clone(),
             MicKey => c.mic_key.text.clone(),
             _ => String::new(),
         }
@@ -605,9 +647,34 @@ enum Closing {
     ObsEnded,
 }
 
+/// Formats a file size in bytes as a compact human-readable label.
+fn format_size(bytes: u64) -> String {
+    const KB: u64 = 1024;
+    const MB: u64 = 1024 * KB;
+    const GB: u64 = 1024 * MB;
+    if bytes >= GB {
+        format!("{:.1} GB", bytes as f64 / GB as f64)
+    } else if bytes >= MB {
+        format!("{} MB", (bytes + MB / 2) / MB)
+    } else if bytes >= KB {
+        format!("{} KB", (bytes + KB / 2) / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Extracts the game folder name for a file under `root`, or None if it sits in `root` directly.
+fn clip_game(root: &Path, clip: &Path) -> Option<String> {
+    let rel = clip.strip_prefix(root).ok()?;
+    let mut parts = rel.components();
+    let first = parts.next()?;
+    parts.next()?;
+    Some(first.as_os_str().to_string_lossy().into_owned())
+}
+
 struct Form {
     window: HWND,
-    dpi: i32,
+    dpi: Cell<i32>,
     /// The size in pixels.
     size: Cell<(i32, i32)>,
     scroll: Cell<i32>,
@@ -618,7 +685,7 @@ struct Form {
     gdi_plus: usize,
     /// The blur behind the window shows through its background.
     glass: bool,
-    fonts: [HFONT; 5],
+    fonts: RefCell<[HFONT; 5]>,
     /// The group that is open.
     page: Cell<usize>,
     file: PathBuf,
@@ -633,8 +700,16 @@ struct Form {
     dragging: Cell<Option<Item>>,
     /// The hotkey box waiting for a key press.
     listening: Cell<Option<Item>>,
-    /// The newest clips, looked up when their page is opened.
+    /// All clips or screenshots found on disk, before applying the game filter.
+    all_clips: RefCell<Vec<PathBuf>>,
+    /// Sorted unique game folder names found in `all_clips`.
+    games: RefCell<Vec<String>>,
+    /// Active game filter (empty means all games).
+    game_filter: RefCell<String>,
+    /// The newest clips or screenshots currently shown, after filtering.
     clips: RefCell<Vec<PathBuf>>,
+    /// Cached formatted file size for each entry in `clips`.
+    clip_sizes: RefCell<Vec<String>>,
     pictures: Pictures,
     /// The clip whose delete button was clicked once.
     deleting: Cell<Option<usize>>,
@@ -711,6 +786,14 @@ pub fn open(
             Some(instance),
             None,
         )?;
+        let window_dpi = GetDpiForWindow(window) as i32;
+        let dpi = if window_dpi > 0 {
+            window_dpi
+                .min((desk.bottom - desk.top) * 96 / HEIGHT)
+                .min((desk.right - desk.left) * 96 / WIDTH)
+        } else {
+            dpi
+        };
         let glass = crate::glass::enable(window);
 
         let mut gdi_plus = 0;
@@ -719,14 +802,14 @@ pub fn open(
 
         FORM.set(Some(Rc::new(Form {
             window,
-            dpi,
+            dpi: Cell::new(dpi),
             size: Cell::new((width, height)),
             scroll: Cell::new(0),
             hover: Cell::new(None),
             resting: Cell::default(),
             gdi_plus,
             glass,
-            fonts: make_fonts(dpi),
+            fonts: RefCell::new(make_fonts(dpi)),
             page: Cell::new(RECORDING),
             file: file.into(),
             original: RefCell::new(config.clone()),
@@ -736,7 +819,11 @@ pub fn open(
             keyboard: Cell::new(false),
             dragging: Cell::new(None),
             listening: Cell::new(None),
+            all_clips: RefCell::default(),
+            games: RefCell::default(),
+            game_filter: RefCell::default(),
             clips: RefCell::default(),
+            clip_sizes: RefCell::default(),
             pictures: Pictures::default(),
             deleting: Cell::new(None),
             copies: RefCell::new(Vec::new()),
@@ -789,7 +876,7 @@ struct Painter<'a> {
 
 impl Painter<'_> {
     fn px(&self, n: i32) -> i32 {
-        n * self.form.dpi / 96
+        n * self.form.dpi.get() / 96
     }
 
     fn fill(&self, [l, t, r, b]: [i32; 4], rgb: u32) {
@@ -827,7 +914,7 @@ impl Painter<'_> {
                 GdipDeleteBrush(brush as _);
             } else {
                 let mut pen = std::ptr::null_mut();
-                GdipCreatePen1(0xFF000000 | rgb, 1.6 * self.form.dpi as f32 / 96.0, UnitPixel, &mut pen);
+                GdipCreatePen1(0xFF000000 | rgb, 1.6 * self.form.dpi.get() as f32 / 96.0, UnitPixel, &mut pen);
                 GdipDrawPath(self.graphics, pen, path);
                 GdipDeletePen(pen);
             }
@@ -855,11 +942,12 @@ impl Painter<'_> {
         if text.is_empty() {
             return;
         }
+        let hfont = self.form.fonts.borrow()[font];
         unsafe {
             if self.form.glass && font != ICON {
-                return crate::glass::text(self.dc, self.form.fonts[font], &mut text, rect, (rgb, rgb), format | DT_NOPREFIX);
+                return crate::glass::text(self.dc, hfont, &mut text, rect, (rgb, rgb), format | DT_NOPREFIX);
             }
-            SelectObject(self.dc, self.form.fonts[font].into());
+            SelectObject(self.dc, hfont.into());
             SetTextColor(self.dc, color(rgb));
             DrawTextW(self.dc, &mut text, &mut rect, format | DT_NOPREFIX);
         }
@@ -880,7 +968,7 @@ impl Painter<'_> {
     fn lines(&self, points: &[(i32, i32)], rgb: u32) {
         unsafe {
             let mut pen = std::ptr::null_mut();
-            GdipCreatePen1(0xFF000000 | rgb, 1.6 * self.form.dpi as f32 / 96.0, UnitPixel, &mut pen);
+            GdipCreatePen1(0xFF000000 | rgb, 1.6 * self.form.dpi.get() as f32 / 96.0, UnitPixel, &mut pen);
             for p in points.windows(2) {
                 let [a, b] = [p[0], p[1]].map(|(x, y)| (self.px(x) as f32, self.px(y) as f32));
                 GdipDrawLine(self.graphics, pen, a.0, a.1, b.0, b.1);
@@ -901,14 +989,15 @@ impl Painter<'_> {
                 let _ = DrawIconEx(self.dc, x, y, icon, size, size, 0, None, DI_NORMAL);
                 let _ = DestroyIcon(icon);
             }
-            SelectObject(self.dc, self.form.fonts[TITLE].into());
+            let title_font = self.form.fonts.borrow()[TITLE];
+            SelectObject(self.dc, title_font.into());
             let mut wide = [0; 2].map(|_| SIZE::default());
             let _ = GetTextExtentPoint32W(self.dc, &[b'C' as u16], &mut wide[0]);
             let mut rust = "rust".encode_utf16().collect::<Vec<_>>();
             let _ = GetTextExtentPoint32W(self.dc, &rust, &mut wide[1]);
             let from = self.px(left) + wide[0].cx;
             let area = RECT { left: from, top: 0, right: from + wide[1].cx + 1, bottom: self.px(HEADER_HEIGHT) };
-            crate::glass::text(self.dc, self.form.fonts[TITLE], &mut rust, area, (0xFFC04D, 0xE8401C), DT_VCENTER | DT_SINGLELINE);
+            crate::glass::text(self.dc, title_font, &mut rust, area, (0xFFC04D, 0xE8401C), DT_VCENTER | DT_SINGLELINE);
         }
     }
 
@@ -985,7 +1074,7 @@ impl Painter<'_> {
     fn link(&self, item: Item, name: &str, value: &str) {
         self.name(item, name, TEXT);
         let listening = self.form.listening.get() == Some(item);
-        let is_key = matches!(item, SaveKey | RecordKey | OnOffKey | DiscordKey | MicKey);
+        let is_key = matches!(item, SaveKey | RecordKey | OnOffKey | DiscordKey | ScreenshotKey | MicKey);
         let (value, rgb) = match () {
             _ if listening => ("Press the new keys", DIM),
             // People thought that the keys were fixed.
@@ -1073,7 +1162,9 @@ impl Painter<'_> {
     }
 
     fn clips(&self, draft: &Draft) {
+        let shots = self.form.page.get() == SCREENSHOTS;
         let clips = self.form.clips.borrow();
+        let sizes = self.form.clip_sizes.borrow();
         let today = unsafe { GetLocalTime() };
         let today = (today.wYear as i32, today.wMonth as i32, today.wDay as i32);
         for (n, path) in clips.iter().enumerate() {
@@ -1086,20 +1177,28 @@ impl Painter<'_> {
             if self.hover(Play(n)) {
                 let (x, y) = ((l + r) / 2, (t + below) / 2);
                 self.circle(x, y, 17, SIDE);
-                self.text("\u{E768}", [x - 16, y - 17, x + 18, y + 17], ICON, WHITE, CENTER);
+                let icon = if shots { "\u{E8A7}" } else { "\u{E768}" };
+                self.text(icon, [x - 16, y - 17, x + 18, y + 17], ICON, WHITE, CENTER);
             }
             let file = path.file_stem().unwrap_or_default().to_string_lossy();
             let (name, time) = name_and_time(&file, today).unwrap_or((&file, String::new()));
+            let size = sizes.get(n).map(String::as_str).unwrap_or("");
+            let meta = match (time.is_empty(), size.is_empty()) {
+                (false, false) => format!("{time}  {size}"),
+                (false, true) => time,
+                (true, false) => size.into(),
+                (true, true) => String::new(),
+            };
             // The small line also tells what the icon under the mouse does.
             let asking = self.form.deleting.get() == Some(n);
             let (copy, delete) = (self.hover(ForDiscord(n)), self.hover(Delete(n)));
-            let (has_copy, delete_copy) = (self.form.copies.borrow().get(n) == Some(&true), self.hover(DeleteCopy(n)));
+            let (has_copy, delete_copy) = (!shots && self.form.copies.borrow().get(n) == Some(&true), self.hover(DeleteCopy(n)));
             let (small, rgb) = match () {
                 _ if asking => ("Click again to delete", ERROR),
                 _ if delete => ("Delete", ERROR),
                 _ if delete_copy => ("Delete copy", ERROR),
-                _ if copy => ("Copy for Discord", ACCENT),
-                _ => (time.as_str(), DIM),
+                _ if copy => (if shots { "Copy to clipboard" } else { "Copy for Discord" }, ACCENT),
+                _ => (meta.as_str(), DIM),
             };
             let line = DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS;
             let end = if has_copy { r - 86 } else { r - 58 };
@@ -1118,10 +1217,11 @@ impl Painter<'_> {
             self.text("\u{E8C8}", self.at.area(ForDiscord(n)), ICON, if copy { ACCENT } else { DIM }, CENTER);
             self.text("\u{E74D}", self.at.area(Delete(n)), ICON, if asking || delete { ERROR } else { DIM }, CENTER);
         }
+        let (one, many) = if shots { ("screenshot", "screenshots") } else { ("clip", "clips") };
         match clips.len() {
             0 => {}
-            1 => self.group_title("1 clip", CLIPS_TOP - self.at.scroll),
-            n => self.group_title(&format!("{n} clips"), CLIPS_TOP - self.at.scroll),
+            1 => self.group_title(&format!("1 {one}  (right-click to show in folder)"), CLIPS_TOP - self.at.scroll),
+            n => self.group_title(&format!("{n} {many}  (right-click to show in folder)"), CLIPS_TOP - self.at.scroll),
         }
         // Clips scroll under the header and the buttons.
         self.fill([SIDE_WIDTH, 0, self.at.width + 1, HEADER_HEIGHT], BACK);
@@ -1134,8 +1234,28 @@ impl Painter<'_> {
             self.round([self.at.width - 9, y, self.at.width - 5, y + length], 2, TRACK, true);
         }
         if clips.is_empty() {
-            let text = format!("No clips yet. {} saves one.", draft.label(SaveKey));
+            let filter = self.form.game_filter.borrow();
+            let text = if filter.is_empty() {
+                if shots {
+                    format!("No screenshots yet. {} takes one.", draft.label(ScreenshotKey))
+                } else {
+                    format!("No clips yet. {} saves one.", draft.label(SaveKey))
+                }
+            } else {
+                format!("No {many} for {filter}.")
+            };
             self.text(&text, [LEFT, HEADER_HEIGHT, self.at.right(), self.at.bottom()], PLAIN, DIM, CENTER);
+        }
+        if !self.form.games.borrow().is_empty() {
+            let filter = self.form.game_filter.borrow();
+            let label = if filter.is_empty() { "All games" } else { filter.as_str() };
+            let [l, t, r, b] = self.at.area(ClipFilter);
+            self.round([l, t + 1, r, b - 1], 6, if self.hover(ClipFilter) { DIM } else { TRACK }, false);
+            self.text(label, [l + 20, t, r - 20, b], SMALL, TEXT, CENTER | DT_END_ELLIPSIS);
+            let arrows = if self.hover(ClipFilter) { WHITE } else { DIM };
+            let y = (t + b) / 2;
+            self.lines(&[(l + 12, y - 4), (l + 8, y), (l + 12, y + 4)], arrows);
+            self.lines(&[(r - 12, y - 4), (r - 8, y), (r - 12, y + 4)], arrows);
         }
         let rgb = if self.hover(Folder) { WHITE } else { ACCENT };
         self.text("Open folder", self.at.area(Folder), PLAIN, rgb, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
@@ -1143,11 +1263,12 @@ impl Painter<'_> {
 
     /// The curve of the logo, next to the page that is open.
     fn crust(&self, left: i32, top: i32) {
-        let at = |x: f32, y: f32| (self.px(left) as f32 + x * self.form.dpi as f32 / 96.0, self.px(top) as f32 + y * self.form.dpi as f32 / 96.0);
+        let dpi = self.form.dpi.get() as f32 / 96.0;
+        let at = |x: f32, y: f32| (self.px(left) as f32 + x * dpi, self.px(top) as f32 + y * dpi);
         let [a, b, c, d] = [(3.6, 1.6), (1.4, 7.0), (1.4, 15.0), (3.6, 20.4)].map(|(x, y)| at(x, y));
         unsafe {
             let mut pen = std::ptr::null_mut();
-            GdipCreatePen1(0xFF000000 | ACCENT, 2.6 * self.form.dpi as f32 / 96.0, UnitPixel, &mut pen);
+            GdipCreatePen1(0xFF000000 | ACCENT, 2.6 * dpi, UnitPixel, &mut pen);
             GdipSetPenLineCap197819(pen, LineCapRound, LineCapRound, DashCapFlat);
             GdipDrawBezier(self.graphics, pen, a.0, a.1, b.0, b.1, c.0, c.1, d.0, d.1);
             GdipDeletePen(pen);
@@ -1156,7 +1277,7 @@ impl Painter<'_> {
 
     /// The icon of a page, 20 wide and high. It is drawn on a grid of 24.
     fn icon(&self, page: usize, left: i32, top: i32, rgb: u32) {
-        let scale = 20.0 / 24.0 * self.form.dpi as f32 / 96.0;
+        let scale = 20.0 / 24.0 * self.form.dpi.get() as f32 / 96.0;
         let (left, top) = (self.px(left) as f32, self.px(top) as f32);
         unsafe {
             let (mut pen, mut brush) = (std::ptr::null_mut(), std::ptr::null_mut());
@@ -1185,6 +1306,13 @@ impl Painter<'_> {
                     let points = [(10.5, 9.7), (14.2, 12.0), (10.5, 14.3)].map(|(x, y)| PointF { X: left + x * scale, Y: top + y * scale });
                     GdipFillPolygon(self.graphics, brush as _, points.as_ptr(), 3, FillModeAlternate);
                     GdipDrawPolygon(self.graphics, pen, points.as_ptr(), 3);
+                }
+                SCREENSHOTS => {
+                    square(3.5, 6.5, 17.0, 12.0, 2.8);
+                    line(8.2, 6.5, 9.4, 4.5);
+                    line(9.4, 4.5, 14.6, 4.5);
+                    line(14.6, 4.5, 15.8, 6.5);
+                    circle(12.0, 12.5, 3.0);
                 }
                 SOUND => {
                     for (x, half) in [(4.5, 1.7), (8.25, 4.5), (12.0, 7.2), (15.75, 3.7), (19.5, 1.7)] {
@@ -1238,7 +1366,7 @@ impl Painter<'_> {
         let draft = self.form.draft.borrow();
         let page = self.form.page.get();
         self.fill([0, 0, self.at.width + 1, self.at.height + 1], BACK);
-        if page == CLIPS {
+        if self.form.is_gallery() {
             self.clips(&draft);
         }
         self.sidebar();
@@ -1315,6 +1443,7 @@ impl Painter<'_> {
                 self.link(SaveKey, "Save replay", &draft.label(SaveKey));
                 self.link(MicKey, "Turn microphone on or off", &draft.label(MicKey));
                 self.link(DiscordKey, "Copy last clip for Discord", &draft.label(DiscordKey));
+                self.link(ScreenshotKey, "Take screenshot", &draft.label(ScreenshotKey));
                 self.link(OnOffKey, "Turn on or off", &draft.label(OnOffKey));
             }
             APP => {
@@ -1324,6 +1453,7 @@ impl Painter<'_> {
                 self.switch(DesktopFolder, "Own folder for desktop clips", true, draft.config.desktop_folder);
                 self.stepper(Startup, "Start with Windows", &draft);
                 self.switch(Auto, "Turn on and off with games", true, draft.config.auto_on_off);
+                self.switch(AutoUpdate, "Check for updates automatically", true, draft.config.auto_update);
                 self.update();
             }
             HELP => {
@@ -1362,11 +1492,11 @@ impl Painter<'_> {
         let mut size = RECT { right: self.px(270), ..Default::default() };
         let mut wide: Vec<u16> = text.encode_utf16().collect();
         unsafe {
-            SelectObject(self.dc, self.form.fonts[SMALL].into());
+            SelectObject(self.dc, self.form.fonts.borrow()[SMALL].into());
             DrawTextW(self.dc, &mut wide, &mut size, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
         }
         // Rounded up, or the last word may not fit.
-        let [width, height] = [size.right, size.bottom].map(|n| n * 96 / self.form.dpi + 2);
+        let [width, height] = [size.right, size.bottom].map(|n| n * 96 / self.form.dpi.get() + 2);
         let box_height = height + 2 * PAD - 4;
         let top = if b + 4 + box_height > self.at.height - 4 { t - 4 - box_height } else { b + 4 };
         let area = [l, top, l + width + 2 * PAD, top + box_height];
@@ -1394,9 +1524,14 @@ impl Painter<'_> {
 }
 
 impl Form {
+    fn is_gallery(&self) -> bool {
+        matches!(self.page.get(), CLIPS | SCREENSHOTS)
+    }
+
     fn layout(&self) -> Layout {
         // Rounded up, because sizes in pixels are rounded down.
-        let unscaled = |n: i32| (n * 96 + self.dpi - 1) / self.dpi;
+        let dpi = self.dpi.get();
+        let unscaled = |n: i32| (n * 96 + dpi - 1) / dpi;
         let (width, height) = self.size.get();
         let footer = self.changed() || !self.error.borrow().is_empty();
         Layout { width: unscaled(width), height: unscaled(height), scroll: self.scroll.get(), footer }
@@ -1410,12 +1545,19 @@ impl Form {
     /// The controls that can be used now.
     fn items(&self) -> Vec<(Item, [i32; 4])> {
         let (at, page) = (self.layout(), self.page.get());
-        let fixed = ITEMS.iter().filter(|(i, p, _)| (*p == page || *p == ALL) && (self.changed() || !matches!(i, Save | Cancel)));
+        let gallery = self.is_gallery();
+        let has_games = !self.games.borrow().is_empty();
+        let fixed = ITEMS.iter().filter(|(i, p, _)| {
+            (*p == page || *p == ALL || (gallery && *p == CLIPS))
+                && (self.changed() || !matches!(i, Save | Cancel))
+                && (has_games || *i != ClipFilter)
+        });
         let mut items: Vec<_> = fixed.map(|(i, ..)| (*i, at.area(*i))).collect();
-        if page == CLIPS {
+        if gallery {
+            let shots = page == SCREENSHOTS;
             for n in 0..self.clips.borrow().len() {
                 items.extend([Play(n), ForDiscord(n), Delete(n)].map(|i| (i, at.area(i))));
-                if self.copies.borrow().get(n) == Some(&true) {
+                if !shots && self.copies.borrow().get(n) == Some(&true) {
                     items.push((DeleteCopy(n), at.area(DeleteCopy(n))));
                 }
             }
@@ -1472,10 +1614,11 @@ impl Form {
             MicDevice => self.look_for_microphones(),
             _ => {}
         }
-        let [l, t, r, b] = self.layout().area(item).map(|n| n * self.dpi / 96);
+        let dpi = self.dpi.get();
+        let [l, t, r, b] = self.layout().area(item).map(|n| n * dpi / 96);
         let mut corner = POINT { x: l, y: t };
         let _ = unsafe { ClientToScreen(self.window, &mut corner) };
-        let under = RECT { left: corner.x, top: corner.y, right: corner.x + r - l, bottom: corner.y + b - t + 3 * self.dpi / 96 };
+        let under = RECT { left: corner.x, top: corner.y, right: corner.x + r - l, bottom: corner.y + b - t + 3 * dpi / 96 };
         let (all, current) = self.draft.borrow().choices(item);
         let mark = |id: &str| if *id == current { "\u{2713}" } else { "" }.to_string();
         let entries: Vec<_> = all.iter().enumerate().map(|(n, (id, name))| (n + 1, name.clone(), mark(id))).collect();
@@ -1539,19 +1682,70 @@ impl Form {
     }
 
     fn look_for_copies(&self) {
+        if self.page.get() == SCREENSHOTS {
+            self.copies.borrow_mut().clear();
+            return;
+        }
         self.copies.replace(self.clips.borrow().iter().map(|c| crate::small::copy_name(c).exists()).collect());
     }
 
-    fn look_for_clips(&self) {
-        self.clips.replace(crate::small::clips(&self.original.borrow().output));
+    fn apply_clip_filter(&self) {
+        let root = self.original.borrow().output.clone();
+        let filter = self.game_filter.borrow().clone();
+        let filtered: Vec<PathBuf> = self
+            .all_clips
+            .borrow()
+            .iter()
+            .filter(|c| filter.is_empty() || clip_game(&root, c).as_deref() == Some(filter.as_str()))
+            .cloned()
+            .collect();
+        let sizes: Vec<String> = filtered
+            .iter()
+            .map(|c| std::fs::metadata(c).map(|m| format_size(m.len())).unwrap_or_default())
+            .collect();
+        self.clips.replace(filtered);
+        self.clip_sizes.replace(sizes);
         self.look_for_copies();
-        // The list may have moved.
         self.deleting.set(None);
         self.scroll_to(self.scroll.get());
     }
 
+    fn step_clip_filter(&self, up: bool) {
+        let games = self.games.borrow();
+        if games.is_empty() {
+            return;
+        }
+        let mut filter = self.game_filter.borrow_mut();
+        let pos = games.iter().position(|g| g == &*filter).map_or(0, |i| i + 1);
+        let total = games.len() + 1;
+        let next = if up { (pos + 1) % total } else { (pos + total - 1) % total };
+        *filter = if next == 0 { String::new() } else { games[next - 1].clone() };
+        drop(filter);
+        drop(games);
+        self.scroll.set(0);
+        self.apply_clip_filter();
+    }
+
+    fn look_for_clips(&self) {
+        let root = self.original.borrow().output.clone();
+        let all = if self.page.get() == SCREENSHOTS {
+            crate::small::screenshots(&root)
+        } else {
+            crate::small::clips(&root)
+        };
+        let mut games: Vec<String> = all.iter().filter_map(|c| clip_game(&root, c)).collect();
+        games.sort_by_key(|g| g.to_ascii_lowercase());
+        games.dedup();
+        if !games.contains(&self.game_filter.borrow()) {
+            self.game_filter.borrow_mut().clear();
+        }
+        self.games.replace(games);
+        self.all_clips.replace(all);
+        self.apply_clip_filter();
+    }
+
     fn scroll_to(&self, scroll: i32) {
-        if self.page.get() != CLIPS {
+        if !self.is_gallery() {
             return;
         }
         let at = self.layout();
@@ -1574,7 +1768,7 @@ impl Form {
             return;
         }
         pictures.extend(missing.iter().map(|c| (c.clone(), None)));
-        let (pictures, window, dpi) = (self.pictures.clone(), self.window.0 as usize, self.dpi);
+        let (pictures, window, dpi) = (self.pictures.clone(), self.window.0 as usize, self.dpi.get());
         std::thread::spawn(move || unsafe {
             let ready = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
             for clip in missing {
@@ -1683,7 +1877,7 @@ impl Form {
             };
             let old = SelectObject(dc, bitmap.into());
             SetBkMode(dc, TRANSPARENT);
-            let old_font = SelectObject(dc, self.fonts[0].into());
+            let old_font = SelectObject(dc, self.fonts.borrow()[0].into());
             let mut graphics = std::ptr::null_mut();
             GdipCreateFromHDC(dc, &mut graphics);
             GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias);
@@ -1692,7 +1886,7 @@ impl Form {
             GdipDeleteGraphics(graphics);
             if self.glass {
                 let _ = GdiFlush();
-                let (pictures, radius) = (self.picture_areas(), 7 * self.dpi / 96);
+                let (pictures, radius) = (self.picture_areas(), 7 * self.dpi.get() / 96);
                 let pixels = std::slice::from_raw_parts_mut(pixels as *mut u32, (width * height) as usize);
                 crate::glass::soften(pixels, width as usize, |x, y| pictures.iter().any(|(rows, p)| rows.contains(&y) && (p.left..p.right).contains(&x) && inside(p, radius, x, y)));
             }
@@ -1707,11 +1901,12 @@ impl Form {
 
     /// Where pictures of clips are in pixels, with the rows that are visible. Their dark parts must not let the blur through.
     fn picture_areas(&self) -> Vec<(std::ops::Range<i32>, RECT)> {
-        if self.page.get() != CLIPS {
+        if !self.is_gallery() {
             return Vec::new();
         }
         let at = self.layout();
-        let px = |n: i32| n * self.dpi / 96;
+        let dpi = self.dpi.get();
+        let px = |n: i32| n * dpi / 96;
         let cards = (0..self.clips.borrow().len()).map(|n| at.card(n));
         let areas = cards.map(|[l, t, r, b]| {
             let bottom = b - CAPTION;
@@ -1723,7 +1918,18 @@ impl Form {
     /// Mouse position in unscaled units.
     fn point(&self, lparam: LPARAM) -> (i32, i32) {
         let (x, y) = (lparam.0 as i16 as i32, (lparam.0 >> 16) as i16 as i32);
-        (x * 96 / self.dpi, y * 96 / self.dpi)
+        let dpi = self.dpi.get();
+        (x * 96 / dpi, y * 96 / dpi)
+    }
+
+    fn right_click(&self, point: (i32, i32)) {
+        if !self.is_gallery() {
+            return;
+        }
+        if let Some((Play(n) | ForDiscord(n) | Delete(n) | DeleteCopy(n), _)) = self.hit(point) {
+            let clip = self.clips.borrow()[n].clone();
+            crate::report::show_in_folder(&clip);
+        }
     }
 
     fn mouse_down(&self, (x, y): (i32, i32)) {
@@ -1743,6 +1949,7 @@ impl Form {
                 self.draft.borrow_mut().slide(item, x, track);
                 unsafe { SetCapture(self.window) };
             }
+            Some((ClipFilter, [l, _, r, _])) => self.step_clip_filter(x > (l + r) / 2),
             Some((item @ (Quality | Resolution | Storage | PcSound | Startup), [l, _, r, _])) => {
                 self.draft.borrow_mut().step(item, x > (l + r) / 2);
             }
@@ -1788,9 +1995,13 @@ impl Form {
         match item {
             Delete(n) if deleting == Some(n) => {
                 let clip = self.clips.borrow()[n].clone();
-                let [game, microphone] = crate::mp4::part_names(&clip);
-                let files = [clip.clone(), crate::small::copy_name(&clip), game, microphone];
-                *self.error.borrow_mut() = recycle(self.window, &files).err().unwrap_or_default();
+                if self.page.get() == SCREENSHOTS {
+                    *self.error.borrow_mut() = recycle(self.window, &[clip]).err().unwrap_or_default();
+                } else {
+                    let [game, microphone] = crate::mp4::part_names(&clip);
+                    let files = [clip.clone(), crate::small::copy_name(&clip), game, microphone];
+                    *self.error.borrow_mut() = recycle(self.window, &files).err().unwrap_or_default();
+                }
                 self.look_for_clips();
                 self.focus.set(None);
             }
@@ -1834,7 +2045,7 @@ impl Form {
                 if n == APP {
                     self.look_for_others();
                 }
-                if n == CLIPS {
+                if self.is_gallery() {
                     self.scroll.set(0);
                     self.look_for_clips();
                 }
@@ -1844,11 +2055,21 @@ impl Form {
                 crate::open(&clip);
             }
             ForDiscord(n) => {
-                let clip = self.clips.borrow()[n].display().to_string();
-                if let Err(e) = crate::start_again(&["small", &clip]) {
+                let clip = self.clips.borrow()[n].clone();
+                if self.page.get() == SCREENSHOTS {
+                    match crate::small::to_clipboard(&clip) {
+                        Ok(()) => {
+                            let volume = self.original.borrow().own_volume;
+                            std::thread::spawn(move || crate::sound::play(crate::sound::SAVED, volume));
+                            crate::toast::show("Copied screenshot", crate::toast::Look::On, None);
+                        }
+                        Err(e) => *self.error.borrow_mut() = e.message().to_string(),
+                    }
+                } else if let Err(e) = crate::start_again(&["small", &clip.display().to_string()]) {
                     *self.error.borrow_mut() = e;
                 }
             }
+            ClipFilter => self.step_clip_filter(true),
             Folder => {
                 let folder = self.original.borrow().output.clone();
                 let _ = std::fs::create_dir_all(&folder);
@@ -1861,7 +2082,7 @@ impl Form {
                     self.draft.borrow_mut().config.output = folder;
                 }
             }
-            SaveKey | RecordKey | OnOffKey | DiscordKey | MicKey => {
+            SaveKey | RecordKey | OnOffKey | DiscordKey | ScreenshotKey | MicKey => {
                 self.error.borrow_mut().clear();
                 self.listening.set(Some(item));
             }
@@ -1904,10 +2125,11 @@ impl Form {
                     self.scroll_to(layout.scroll + by);
                 }
             }
+            (VK_LEFT | VK_RIGHT, Some(ClipFilter)) => self.step_clip_filter(vk == VK_RIGHT),
             (VK_LEFT | VK_RIGHT, Some(item @ (Length | Quality | Monitor | Resolution | Rate | Bitrate | MicVolume | PcVolume | OwnVolume | MicDevice | Storage | PcSound | Startup))) => {
                 self.draft.borrow_mut().step(item, vk == VK_RIGHT)
             }
-            (VK_SPACE | VK_RETURN, Some(item @ (Page(_) | Rate | Monitor | MicDevice | Stretch | Hevc | Mouse | Mic | MicFile | DesktopFolder | Auto | SaveKey | RecordKey | OnOffKey | DiscordKey | MicKey | Browse | Recorders | Update | Report | Log | Donate | Play(_) | ForDiscord(_) | Delete(_) | DeleteCopy(_) | Folder | Cancel | Minimize | Maximize | Close | Save))) => {
+            (VK_SPACE | VK_RETURN, Some(item @ (Page(_) | Rate | Monitor | MicDevice | Stretch | Hevc | Mouse | Mic | MicFile | DesktopFolder | Auto | AutoUpdate | SaveKey | RecordKey | OnOffKey | DiscordKey | ScreenshotKey | MicKey | Browse | Recorders | Update | Report | Log | Donate | Play(_) | ForDiscord(_) | Delete(_) | DeleteCopy(_) | ClipFilter | Folder | Cancel | Minimize | Maximize | Close | Save))) => {
                 return self.press(item);
             }
             (VK_RETURN, _) => return self.save(),
@@ -1931,6 +2153,7 @@ impl Form {
                         SaveKey => &mut draft.config.save_key,
                         RecordKey => &mut draft.config.record_key,
                         DiscordKey => &mut draft.config.discord_key,
+                        ScreenshotKey => &mut draft.config.screenshot_key,
                         MicKey => &mut draft.config.mic_key,
                         _ => &mut draft.config.on_off_key,
                     } = key;
@@ -1950,12 +2173,12 @@ impl Form {
     fn check(&self, c: &Config) -> std::result::Result<(), String> {
         // An error is shown on the page where it can be fixed.
         let page = self.page.replace(HOTKEYS);
-        let keys = [&c.save_key, &c.record_key, &c.on_off_key, &c.discord_key, &c.mic_key];
+        let keys = [&c.save_key, &c.record_key, &c.on_off_key, &c.discord_key, &c.screenshot_key, &c.mic_key];
         if (1..keys.len()).any(|i| keys[..i].contains(&keys[i])) {
             return Err("The hotkeys must be different from each other.".into());
         }
         // The last one is not taken without a microphone.
-        for Hotkey { text, modifiers, vk } in keys.into_iter().take(if c.mic { 5 } else { 4 }) {
+        for Hotkey { text, modifiers, vk } in keys.into_iter().take(if c.mic { 6 } else { 5 }) {
             // The app's own hotkeys are off while this window is open, so a failure means another app.
             unsafe {
                 RegisterHotKey(Some(self.window), 1, HOT_KEY_MODIFIERS(*modifiers), *vk)
@@ -1989,7 +2212,7 @@ impl Form {
                 // The button is gone now.
                 self.focus.set(None);
                 self.hover.set(None);
-                if self.page.get() == CLIPS {
+                if self.is_gallery() {
                     self.look_for_clips();
                 }
                 (self.on_done)(true);
@@ -2006,6 +2229,34 @@ impl Form {
         (size != c.window_size && !unsafe { IsZoomed(self.window).as_bool() || IsIconic(self.window).as_bool() }).then_some(size)
     }
 
+    fn update_dpi(&self, new_dpi: i32, suggested: RECT) {
+        if new_dpi <= 0 || new_dpi == self.dpi.get() {
+            return;
+        }
+        self.dpi.set(new_dpi);
+        let old_fonts = self.fonts.replace(make_fonts(new_dpi));
+        unsafe {
+            for f in old_fonts {
+                let _ = DeleteObject(f.into());
+            }
+            let _ = SetWindowPos(
+                self.window,
+                None,
+                suggested.left,
+                suggested.top,
+                suggested.right - suggested.left,
+                suggested.bottom - suggested.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+        self.pictures.lock().unwrap().clear();
+        if self.is_gallery() {
+            self.scroll_to(self.scroll.get());
+        } else {
+            self.redraw();
+        }
+    }
+
     fn close(&self) {
         // Only the size, so everything else in the file stays as it was.
         if let Ok(mut c) = config::load(&self.file, false) {
@@ -2017,7 +2268,7 @@ impl Form {
         FORM.set(None);
         unsafe {
             let _ = DestroyWindow(self.window);
-            for f in self.fonts {
+            for f in *self.fonts.borrow() {
                 let _ = DeleteObject(f.into());
             }
             GdiplusShutdown(self.gdi_plus);
@@ -2079,6 +2330,7 @@ extern "system" fn on_message(window: HWND, message: u32, wparam: WPARAM, lparam
         WM_PAINT => f.paint(),
         WM_ERASEBKGND => return LRESULT(1),
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => f.mouse_down(f.point(lparam)),
+        WM_RBUTTONUP => f.right_click(f.point(lparam)),
         WM_MOUSEMOVE => f.mouse_move(f.point(lparam)),
         WM_MOUSELEAVE => {
             f.hover.set(None);
@@ -2106,6 +2358,8 @@ extern "system" fn on_message(window: HWND, message: u32, wparam: WPARAM, lparam
         }
         // Alt combinations and F10 arrive here. Alt+F4 still closes the window otherwise.
         WM_SYSKEYDOWN if f.listening.get().is_some() => f.key(VIRTUAL_KEY(wparam.0 as u16)),
+        // PrintScreen only fires WM_KEYUP / WM_SYSKEYUP in Win32.
+        WM_KEYUP | WM_SYSKEYUP if f.listening.get().is_some() && VIRTUAL_KEY(wparam.0 as u16) == VK_SNAPSHOT => f.key(VK_SNAPSHOT),
         WM_ACTIVATE => {
             let active = wparam.0 & 0xFFFF != 0;
             (f.on_active)(active);
@@ -2122,12 +2376,16 @@ extern "system" fn on_message(window: HWND, message: u32, wparam: WPARAM, lparam
                 f.look_for_others();
                 f.redraw();
             }
-            // A clip may have been saved or deleted meanwhile.
-            if active && f.page.get() == CLIPS {
+            // A clip or screenshot may have been saved or deleted meanwhile.
+            if active && f.is_gallery() {
                 f.look_for_clips();
-                f.redraw();
             }
             return default();
+        }
+        WM_DPICHANGED => {
+            let new_dpi = (wparam.0 & 0xFFFF) as i32;
+            let suggested = unsafe { *(lparam.0 as *const RECT) };
+            f.update_dpi(new_dpi, suggested);
         }
         WM_KILLFOCUS => {
             f.listening.set(None);
@@ -2140,7 +2398,8 @@ extern "system" fn on_message(window: HWND, message: u32, wparam: WPARAM, lparam
         }
         WM_GETMINMAXINFO => {
             let limits = unsafe { &mut *(lparam.0 as *mut MINMAXINFO) };
-            limits.ptMinTrackSize = POINT { x: MIN.0 * f.dpi / 96, y: MIN.1 * f.dpi / 96 };
+            let dpi = f.dpi.get();
+            limits.ptMinTrackSize = POINT { x: MIN.0 * dpi / 96, y: MIN.1 * dpi / 96 };
             // Without this a full window would cover the taskbar.
             let mut screen = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
             if unsafe { GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &mut screen) }.as_bool() {
@@ -2155,7 +2414,8 @@ extern "system" fn on_message(window: HWND, message: u32, wparam: WPARAM, lparam
             let _ = unsafe { GetWindowRect(window, &mut corner) };
             let (x, y) = (lparam.0 as i16 as i32 - corner.left, (lparam.0 >> 16) as i16 as i32 - corner.top);
             let full = unsafe { IsZoomed(window) }.as_bool();
-            let edge = if full { 0 } else { EDGE * f.dpi / 96 };
+            let dpi = f.dpi.get();
+            let edge = if full { 0 } else { EDGE * dpi / 96 };
             let (left, right) = (x < edge, x >= corner.right - corner.left - edge);
             let (top, bottom) = (y < edge, y >= corner.bottom - corner.top - edge);
             let side = match (left, right, top, bottom) {
@@ -2172,7 +2432,7 @@ extern "system" fn on_message(window: HWND, message: u32, wparam: WPARAM, lparam
             if side != 0 {
                 return LRESULT(side as isize);
             }
-            let point = (x * 96 / f.dpi, y * 96 / f.dpi);
+            let point = (x * 96 / dpi, y * 96 / dpi);
             let header = point.1 < HEADER_HEIGHT && f.hit(point).is_none();
             return LRESULT(if header { HTCAPTION } else { HTCLIENT } as isize);
         }
@@ -2231,12 +2491,23 @@ mod tests {
         assert_eq!(days((2027, 3, 1)) - days((2027, 2, 28)), 1);
     }
 
+    #[test]
+    fn formats_clip_sizes_and_extracts_game_folder() {
+        assert_eq!(format_size(512), "512 B");
+        assert_eq!(format_size(1500), "1 KB");
+        assert_eq!(format_size(25 * 1024 * 1024), "25 MB");
+        assert_eq!(format_size(1536 * 1024 * 1024), "1.5 GB");
+        let root = Path::new("X:\\clips");
+        assert_eq!(clip_game(root, Path::new("X:\\clips\\VALORANT\\a.mp4")).as_deref(), Some("VALORANT"));
+        assert_eq!(clip_game(root, Path::new("X:\\clips\\Replay.mp4")), None);
+    }
+
     fn draft() -> Draft {
         let key = |vk| config::hotkey_from(2, vk).unwrap();
         Draft::new(&Config {
             replay_seconds: 60,
             bitrate_mbps: 26,
-            fps: 60,
+            fps: Some(60),
             monitor: String::new(),
             video_size: Some((1920, 1080)),
             stretch: true,
@@ -2256,10 +2527,16 @@ mod tests {
             record_key: key(0x78),
             on_off_key: key(0x77),
             discord_key: key(0x76),
+            screenshot_key: key(0x7A),
             mic_key: key(0x75),
             autostart: false,
             autostart_on: false,
             auto_on_off: false,
+            auto_update: true,
+            recording_indicator: false,
+            priority_boost: false,
+            include_games: Vec::new(),
+            exclude_apps: Vec::new(),
             output: "X:\\clips".into(),
             desktop_folder: false,
             window_size: (620, 608),
@@ -2277,7 +2554,11 @@ mod tests {
         for _ in 0..5 {
             d.step(Rate, true);
         }
-        assert_eq!(d.config.fps, 144);
+        assert_eq!(d.config.fps, Some(144));
+        for _ in 0..10 {
+            d.step(Rate, false);
+        }
+        assert_eq!((d.config.fps, d.label(Rate)), (None, "Match Hz".into()));
     }
 
     #[test]
@@ -2374,14 +2655,20 @@ mod tests {
         let mut d = draft();
         d.monitors = vec![("1".into(), "One".into())];
         let (all, current) = d.choices(Monitor);
-        assert_eq!(all, [("", "Main monitor"), ("1", "One")].map(|(id, name)| (id.into(), name.into())));
+        assert_eq!(
+            all,
+            [("", "Main monitor"), ("auto", "Active game"), ("game", "Game window"), ("1", "One")]
+                .map(|(id, name)| (id.into(), name.into()))
+        );
         assert_eq!(current, "");
         d.choose(Monitor, "1");
         assert_eq!((d.label(Monitor), d.label(MicDevice)), ("One".into(), "Windows default".into()));
         assert_eq!(d.choices(MicDevice).0.len(), 1);
         assert_eq!(d.choices(Rate).1, "60");
         d.choose(Rate, "45");
-        assert_eq!((d.config.fps, d.label(Rate)), (45, "45 FPS".into()));
+        assert_eq!((d.config.fps, d.label(Rate)), (Some(45), "45 FPS".into()));
+        d.choose(Rate, "auto");
+        assert_eq!((d.config.fps, d.label(Rate)), (None, "Match Hz".into()));
     }
 
     #[test]
@@ -2416,7 +2703,7 @@ mod tests {
                     assert!(apart || r <= l2 || r2 <= l || b <= t2 || b2 <= t, "{a:?} overlaps {c:?} at {width}x{height}");
                 }
             }
-            for (i, page, [l, t, r, b]) in items.iter().filter(|i| i.1 < ALL && i.0 != Folder) {
+            for (i, page, [l, t, r, b]) in items.iter().filter(|i| i.1 < ALL && !matches!(i.0, Folder | ClipFilter)) {
                 let inside = PAGES[*page].1.iter().any(|(_, rows)| rows.windows(2).any(|w| w[0] < *t && *b < w[1]));
                 assert!(inside && *l >= LEFT + INSET && *r <= at.right() - INSET, "{i:?} is not in a row");
             }
