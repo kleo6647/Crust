@@ -2,6 +2,7 @@
 
 use std::ffi::c_void;
 use std::mem::transmute;
+use windows::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -77,12 +78,18 @@ pub fn texture(device: &ID3D11Device, [width, height]: [u32; 2], bind: D3D11_BIN
 
 /// The compiler is part of Windows. It is loaded here so the recorder never has it in memory.
 pub fn compile(text: &str, entry: PCSTR, kind: PCSTR) -> Result<Vec<u8>> {
+    struct Library(HMODULE);
+    impl Drop for Library {
+        fn drop(&mut self) {
+            let _ = unsafe { FreeLibrary(self.0) };
+        }
+    }
     type Compile = unsafe extern "system" fn(
         *const u8, usize, PCSTR, *const c_void, *const c_void, PCSTR, PCSTR, u32, u32, *mut Option<ID3DBlob>, *mut Option<ID3DBlob>,
     ) -> HRESULT;
     unsafe {
-        let library = LoadLibraryExW(w!("d3dcompiler_47.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)?;
-        let compile: Compile = transmute(GetProcAddress(library, s!("D3DCompile")).ok_or_else(Error::from_thread)?);
+        let library = Library(LoadLibraryExW(w!("d3dcompiler_47.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)?);
+        let compile: Compile = transmute(GetProcAddress(library.0, s!("D3DCompile")).ok_or_else(Error::from_thread)?);
         let (mut code, mut errors) = (None, None);
         let nothing = std::ptr::null();
         compile(text.as_ptr(), text.len(), PCSTR::null(), nothing, nothing, entry, kind, 0, 0, &mut code, &mut errors).ok()?;

@@ -7,12 +7,27 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::mem::{size_of, transmute, zeroed};
 use std::ptr::null_mut;
-use windows::Win32::Foundation::E_FAIL;
+use windows::Win32::Foundation::{E_FAIL, FreeLibrary, HMODULE};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
 use windows::core::{Error, GUID, Interface, Result, s, w};
 
-const API: u32 = 13 | 1 << 24;
+const API_MAJOR: u32 = 13;
+const API_MINOR: u32 = 1;
+const API: u32 = API_MAJOR | API_MINOR << 24;
+
+fn supports_api(packed: u32) -> bool {
+    let (major, minor) = (packed >> 4, packed & 0xF);
+    (major, minor) >= (API_MAJOR, API_MINOR)
+}
+
+struct Library(HMODULE);
+
+impl Drop for Library {
+    fn drop(&mut self) {
+        let _ = unsafe { FreeLibrary(self.0) };
+    }
+}
 
 const fn version(n: u32) -> u32 {
     API | n << 16 | 7 << 28
@@ -298,6 +313,8 @@ pub struct Encoder {
     count: usize,
     /// What a player needs before the first frame.
     pub header: Vec<u8>,
+    // Kept last so the DLL stays loaded until `Drop` destroys the encoder session.
+    _library: Library,
 }
 
 fn check(status: i32, what: usize) -> Result<()> {
@@ -308,14 +325,32 @@ impl Encoder {
     /// Fails on other cards, on cards without B-frames and with old drivers.
     pub fn new(device: &ID3D11Device, from: [u32; 2], size: [u32; 2], fps: u32, bitrate: u32) -> Result<Self> {
         unsafe {
-            let scaler = Scaler::new(device, from, size)?;
-            let library = LoadLibraryExW(w!("nvEncodeAPI64.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)?;
-            let create = GetProcAddress(library, s!("NvEncodeAPICreateInstance")).ok_or_else(Error::from_thread)?;
+            // Check driver and NVENC version first so non-NVIDIA cards or old drivers skip shader compilation.
+            let library = Library(LoadLibraryExW(w!("nvEncodeAPI64.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)?);
+            if let Some(get_max) = GetProcAddress(library.0, s!("NvEncodeAPIGetMaxSupportedVersion")) {
+                let get_max: unsafe extern "system" fn(*mut u32) -> i32 = transmute(get_max);
+                let mut supported = 0u32;
+                check(get_max(&mut supported), 0)?;
+                if !supports_api(supported) {
+                    return Err(Error::new(
+                        E_FAIL,
+                        format!(
+                            "NVIDIA driver supports NVENC {}.{}, need {}.{}",
+                            supported >> 4,
+                            supported & 0xF,
+                            API_MAJOR,
+                            API_MINOR
+                        ),
+                    ));
+                }
+            }
+            let create = GetProcAddress(library.0, s!("NvEncodeAPICreateInstance")).ok_or_else(Error::from_thread)?;
             let create: unsafe extern "system" fn(*mut Functions) -> i32 = transmute(create);
             let mut functions: Box<Functions> = Box::new(zeroed());
             functions.version = version(2);
             check(create(&mut *functions), 0)?;
 
+            let scaler = Scaler::new(device, from, size)?;
             let mut open: OpenSession = zeroed();
             (open.version, open.device, open.api) = (version(1), device.as_raw(), API);
             let start: unsafe extern "system" fn(*mut OpenSession, *mut Pointer) -> i32 = transmute(functions.list[OPEN_SESSION]);
@@ -334,6 +369,7 @@ impl Encoder {
                 ahead: 0,
                 count: 0,
                 header: Vec::new(),
+                _library: library,
             };
             check(status, OPEN_SESSION)?;
             if e.caps(MAX_B_FRAMES)? == 0 {
@@ -502,5 +538,19 @@ impl Drop for Encoder {
             }
             self.call::<c_void>(DESTROY_ENCODER, null_mut());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checks_packed_nvenc_api_version() {
+        assert!(!supports_api((12 << 4) | 2));
+        assert!(!supports_api(13 << 4));
+        assert!(supports_api((13 << 4) | 1));
+        assert!(supports_api((13 << 4) | 2));
+        assert!(supports_api(14 << 4));
     }
 }
