@@ -1,6 +1,5 @@
 //! A small notification that comes out of the right edge of the screen and fades away by itself.
 
-use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -17,7 +16,7 @@ use windows::Win32::Graphics::GdiPlus::{
     LineJoinRound, PointF, RectF, SmoothingModeAntiAlias, TextRenderingHintAntiAlias, UnitPixel,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::HiDpi::GetDpiForSystem;
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForSystem, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, Result, w};
 
@@ -119,7 +118,7 @@ struct Picture {
 impl Picture {
     unsafe fn new(dc: HDC, text: &str, look: Look) -> Result<Self> {
         unsafe {
-            let scale = GetDpiForSystem() as f32 / 96.0;
+            let scale = monitor_dpi(target_monitor()) as f32 / 96.0;
             let (title, detail) = text.split_once('|').unwrap_or((text, ""));
             let mut graphics = std::ptr::null_mut();
             GdipCreateFromHDC(dc, &mut graphics);
@@ -284,7 +283,7 @@ unsafe fn animate(dc: HDC, picture: &Picture, click: Option<PathBuf>) -> Result<
         // Seen on the monitor, but not in clips. Windows before 10 version 2004 can't, and then it is in them.
         let _ = SetWindowDisplayAffinity(window, WDA_EXCLUDEFROMCAPTURE);
 
-        let to = POINT { x: GetSystemMetrics(SM_CXSCREEN) - size.cx, y: (TOP * picture.scale) as i32 };
+        let to = place_on_monitor(target_screen(), size, (TOP * picture.scale) as i32);
         let start = Instant::now();
         // It does not come in again when one is there already.
         let begin = if replaced.is_some() { IN } else { 0.0 };
@@ -294,7 +293,7 @@ unsafe fn animate(dc: HDC, picture: &Picture, click: Option<PathBuf>) -> Result<
             while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
                 DispatchMessageW(&message);
                 if let (WM_LBUTTONUP, Some(clip)) = (message.message, &click) {
-                    let _ = std::process::Command::new("explorer").raw_arg(format!("/select,\"{}\"", clip.display())).spawn();
+                    crate::report::show_in_folder(clip);
                     let _ = DestroyWindow(window);
                 }
             }
@@ -340,9 +339,167 @@ unsafe fn animate(dc: HDC, picture: &Picture, click: Option<PathBuf>) -> Result<
     }
 }
 
+/// The active game's monitor, or the foreground window's monitor, falling back to primary.
+unsafe fn target_monitor() -> HMONITOR {
+    unsafe {
+        crate::game::current().map(|g| g.monitor()).unwrap_or_else(|| {
+            let fg = GetForegroundWindow();
+            if fg.is_invalid() {
+                MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY)
+            } else {
+                MonitorFromWindow(fg, MONITOR_DEFAULTTOPRIMARY)
+            }
+        })
+    }
+}
+
+unsafe fn monitor_dpi(monitor: HMONITOR) -> i32 {
+    unsafe {
+        let (mut x_dpi, mut y_dpi) = (0, 0);
+        if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x_dpi, &mut y_dpi).is_ok() && x_dpi > 0 {
+            x_dpi as i32
+        } else {
+            GetDpiForSystem() as i32
+        }
+    }
+}
+
+/// The bounds of the active game's monitor, or the foreground window's monitor, falling back to primary.
+unsafe fn target_screen() -> RECT {
+    unsafe {
+        let monitor = target_monitor();
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return info.rcMonitor;
+        }
+        RECT { left: 0, top: 0, right: GetSystemMetrics(SM_CXSCREEN), bottom: GetSystemMetrics(SM_CYSCREEN) }
+    }
+}
+
+fn place_on_monitor(screen: RECT, size: SIZE, top_offset: i32) -> POINT {
+    POINT { x: screen.right - size.cx, y: screen.top + top_offset }
+}
+
+/// Shows or hides a subtle red corner dot during manual recordings. Excluded from capture and click-through.
+pub fn set_recording_indicator(show: bool) {
+    let class = w!("CrustRecDot");
+    unsafe {
+        if let Ok(existing) = FindWindowW(class, PCWSTR::null()) {
+            if !show {
+                let _ = PostMessageW(Some(existing), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            return;
+        }
+    }
+    if !show {
+        return;
+    }
+    std::thread::spawn(|| {
+        let _ = unsafe { run_indicator() };
+    });
+}
+
+unsafe extern "system" fn indicator_proc(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    unsafe {
+        if message == WM_DESTROY {
+            PostQuitMessage(0);
+            return LRESULT(0);
+        }
+        DefWindowProcW(window, message, wparam, lparam)
+    }
+}
+
+unsafe fn run_indicator() -> Result<()> {
+    unsafe {
+        let class = w!("CrustRecDot");
+        let instance: HINSTANCE = GetModuleHandleW(None)?.into();
+        RegisterClassW(&WNDCLASSW {
+            lpfnWndProc: Some(indicator_proc),
+            hInstance: instance,
+            lpszClassName: class,
+            ..Default::default()
+        });
+        let scale = monitor_dpi(target_monitor()) as f32 / 96.0;
+        let side = (18.0 * scale).round() as i32;
+        let style = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        let window = CreateWindowExW(style, class, w!("Crust recording"), WS_POPUP, 0, 0, side, side, None, None, Some(instance), None)?;
+        let _ = SetWindowDisplayAffinity(window, WDA_EXCLUDEFROMCAPTURE);
+
+        let dc = CreateCompatibleDC(None);
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: side,
+                biHeight: -side,
+                biPlanes: 1,
+                biBitCount: 32,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut raw = std::ptr::null_mut();
+        let bitmap = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut raw, None, 0)?;
+        let pixels = std::slice::from_raw_parts_mut(raw as *mut u32, (side * side) as usize);
+        let center = (side as f32 - 1.0) / 2.0;
+        let inner = 5.5 * scale;
+        let outer = 7.5 * scale;
+        for y in 0..side {
+            for x in 0..side {
+                let d = (x as f32 - center).hypot(y as f32 - center);
+                let pixel = if d <= inner {
+                    let a = ((inner - d + 0.5).clamp(0.0, 1.0) * 240.0) as u32;
+                    let (r, g, b) = (255 * a / 255, 59 * a / 255, 59 * a / 255);
+                    a << 24 | r << 16 | g << 8 | b
+                } else if d <= outer {
+                    let a = ((outer - d).clamp(0.0, 1.0) * 140.0) as u32;
+                    let (r, g, b) = (18 * a / 255, 18 * a / 255, 20 * a / 255);
+                    a << 24 | r << 16 | g << 8 | b
+                } else {
+                    0
+                };
+                pixels[(y * side + x) as usize] = pixel;
+            }
+        }
+        let old = SelectObject(dc, bitmap.into());
+        let screen = target_screen();
+        let margin = (18.0 * scale).round() as i32;
+        let to = POINT { x: screen.right - side - margin, y: screen.top + margin };
+        let size = SIZE { cx: side, cy: side };
+        let from = POINT::default();
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+            ..Default::default()
+        };
+        let _ = UpdateLayeredWindow(window, None, Some(&to), Some(&size), Some(dc), Some(&from), COLORREF(0), Some(&blend), ULW_ALPHA);
+        let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
+        SelectObject(dc, old);
+        let _ = DeleteObject(bitmap.into());
+        let _ = DeleteDC(dc);
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+            DispatchMessageW(&msg);
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn places_toast_on_secondary_monitors() {
+        let size = SIZE { cx: 300, cy: 56 };
+        let primary = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let left_screen = RECT { left: -1920, top: 100, right: 0, bottom: 1180 };
+        let right_screen = RECT { left: 1920, top: -200, right: 4480, bottom: 1240 };
+        assert_eq!(place_on_monitor(primary, size, 96), POINT { x: 1620, y: 96 });
+        assert_eq!(place_on_monitor(left_screen, size, 96), POINT { x: -300, y: 196 });
+        assert_eq!(place_on_monitor(right_screen, size, 96), POINT { x: 4180, y: -104 });
+    }
 
     #[test]
     fn comes_in_waits_and_leaves_without_jumps() {

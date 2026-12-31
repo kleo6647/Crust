@@ -1,9 +1,10 @@
 //! Reporting a bug: opens GitHub's page for it with what this PC is filled in, and shows the log. Nothing is sent by the app.
 
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1};
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
 use windows::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems};
 use windows::core::{HSTRING, w};
@@ -27,15 +28,24 @@ fn is_own(start: &[u8]) -> bool {
     start.is_empty() || start.len() == 21 && start[4] == b'-' && start[13] == b':' && start.ends_with(b"  ")
 }
 
-/// Opens the folder of the log, with the log selected.
-pub fn show_log() {
+/// Opens the folder containing `path` in Explorer with that file selected.
+pub fn show_in_folder(path: &Path) {
     unsafe {
-        let file = ILCreateFromPathW(&HSTRING::from(log_file().as_path()));
+        let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let file = ILCreateFromPathW(&HSTRING::from(path));
         if !file.is_null() {
             let _ = SHOpenFolderAndSelectItems(file, None, 0);
             ILFree(Some(file));
         }
+        if com {
+            CoUninitialize();
+        }
     }
+}
+
+/// Opens the folder of the log, with the log selected.
+pub fn show_log() {
+    show_in_folder(&log_file());
 }
 
 /// Shows the log too, ready to be dragged into the page that opens.
