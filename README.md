@@ -76,7 +76,8 @@ To remove Crust, turn off *Start with Windows* in the settings, quit it and dele
 - **Recording** for as long as you like
 - **Screenshots** with one key, and a page in the app to see, copy and delete them
 - **Up to 4K, and up to 240 FPS**, if your graphics card can keep up, or a size you type yourself
-- **Pick the monitor** to record, or let it follow your game, or record only the game's window
+- **Pick what to record**: the whole screen, only your game, or always the same game. On Windows 10, only your game most likely still records the whole screen
+- **More than one monitor?** Pick one, or let Crust record the one you are playing on
 - **Game sound** from the output you pick, the microphone you pick, both, or only the microphone
 - **Game only**: leaves voice chat apps and music out of the clip while a game is running. **Game + Discord** keeps your friends in it, with their own volume
 - **Trim** a clip on the Clips page, and play it there first. It saves a new clip in seconds and keeps the quality, because the video is not converted again

@@ -275,7 +275,7 @@ fn about(item: Item) -> Option<&'static str> {
         Length => "How much of your game is saved when you press the save key. Longer takes more room.",
         Bitrate => "Higher looks sharper, but makes bigger files and takes more room.",
         Quality => "Quick choices for the bit rate above. Constant gives every picture the same quality, so calm scenes take less room. It needs an NVIDIA card.",
-        Monitor => "The monitor that is recorded. Main monitor is the one chosen in Windows. Only the game's window leaves out everything else, and records nothing without a game.",
+        Monitor => "Only my game leaves your desktop, chats and pop-ups out of your clips. To always record the same game, open it first and pick it here.",
         Resolution => "The size of the video. In-game keeps the size your game runs at. Custom lets you type one.",
         Rate => "How smooth the video is, in pictures a second. 60 is good for most games. Higher is heavier for your PC.",
         Stretch => "Stretches the picture over the whole video, so there are no black bars.",
@@ -442,11 +442,13 @@ struct Draft {
     microphones: Vec<(String, String)>,
     outputs: Vec<(String, String)>,
     monitors: Vec<(String, String)>,
+    /// The open games, which can be recorded alone.
+    open: Vec<(String, String)>,
 }
 
 impl Draft {
     fn new(config: &Config) -> Self {
-        Draft { config: config.clone(), microphones: Vec::new(), outputs: Vec::new(), monitors: Vec::new() }
+        Draft { config: config.clone(), microphones: Vec::new(), outputs: Vec::new(), monitors: Vec::new(), open: Vec::new() }
     }
 
     /// What a list has to choose from, as ids and names, and the id it is now. The one chosen in Windows has no id.
@@ -468,9 +470,17 @@ impl Draft {
             PcSound => return named(PC_SOUNDS.map(String::from).into()),
             Rate => return (RATES.map(|n| (n.to_string(), format!("{n} FPS"))).into(), c.fps.to_string()),
             Monitor => {
-                let games = [(ACTIVE, "Monitor of the game"), (GAME, "Only the game's window")];
-                let all = [("", "Main monitor")].into_iter().chain(games).map(|(id, name)| (id.into(), name.into()));
-                return (all.chain(self.monitors.iter().cloned()).collect(), c.monitor.clone());
+                // With one monitor there is nothing to pick between them, unless it was picked before.
+                let many = self.monitors.len() > 1;
+                let all = [("", self.main_name()), (ACTIVE, PLAYING_ON), (GAME, ONLY_GAME)];
+                let all = all.into_iter().filter(|(id, _)| many || *id != ACTIVE || c.monitor == ACTIVE).map(|(id, name)| (id.into(), name.into()));
+                let monitors = self.monitors.iter().filter(|m| many || m.0 == c.monitor).cloned();
+                // The chosen one stays on the list while it is closed. The title of a game can change, its file doesn't.
+                let chosen = config::chosen(&c.monitor);
+                let open = self.open.iter().filter(|g| chosen.is_none_or(|(file, _)| file != g.0));
+                let one = chosen.map(|(file, name)| (file.to_string(), name.to_string())).into_iter().chain(open.cloned());
+                let one = one.map(|(file, name)| (format!("game:{file}/{name}"), name));
+                return (all.chain(one).chain(monitors).collect(), c.monitor.clone());
             }
             PcDevice => ("Windows default", &self.outputs, &c.output_device),
             _ => ("Windows default", &self.microphones, &c.mic_device),
@@ -478,6 +488,10 @@ impl Draft {
         let mut all = vec![(String::new(), first.to_string())];
         all.extend(list.iter().cloned());
         (all, current.clone())
+    }
+
+    fn main_name(&self) -> &'static str {
+        if self.monitors.len() > 1 { "Main monitor" } else { "Whole screen" }
     }
 
     fn choose(&mut self, item: Item, id: &str) {
@@ -503,6 +517,12 @@ impl Draft {
 
     /// Moves a value one step, for the arrow keys.
     fn step(&mut self, item: Item, up: bool) {
+        if item == Monitor {
+            let (all, now) = self.choices(item);
+            let at = all.iter().position(|c| c.0 == now).unwrap_or(0);
+            self.config.monitor = all[if up { (at + 1).min(all.len() - 1) } else { at.saturating_sub(1) }].0.clone();
+            return;
+        }
         let c = &mut self.config;
         let nudge = |value: u32, by: u32| if up { value + by } else { value.saturating_sub(by) };
         match item {
@@ -542,7 +562,6 @@ impl Draft {
             Auto => (c.auto_on_off, c.autostart_on) = (!c.auto_on_off, c.auto_on_off),
             PcDevice if c.pc_sound => c.output_device = next_device(&self.outputs, &c.output_device, up),
             MicDevice if c.mic => c.mic_device = next_device(&self.microphones, &c.mic_device, up),
-            Monitor => c.monitor = next_device(&self.monitors, &c.monitor, up),
             MicVolume if c.mic => {
                 c.mic_volume = nudge(c.mic_volume, 5).clamp(*config::MIC_VOLUMES.start(), *config::MIC_VOLUMES.end())
             }
@@ -587,10 +606,10 @@ impl Draft {
             PcDevice => device_name(&self.outputs, &c.output_device),
             MicDevice if c.mic_device.is_empty() => "Windows default".into(),
             MicDevice => device_name(&self.microphones, &c.mic_device),
-            Monitor if c.monitor.is_empty() => "Main monitor".into(),
-            Monitor if c.monitor == ACTIVE => "Monitor of the game".into(),
-            Monitor if c.monitor == GAME => "Only the game's window".into(),
-            Monitor => device_name(&self.monitors, &c.monitor),
+            Monitor if c.monitor.is_empty() => self.main_name().into(),
+            Monitor if c.monitor == ACTIVE => PLAYING_ON.into(),
+            Monitor if c.monitor == GAME => ONLY_GAME.into(),
+            Monitor => config::chosen(&c.monitor).map_or_else(|| device_name(&self.monitors, &c.monitor), |(_, name)| name.into()),
             MicFile => SEPARATE[c.apart as usize].1.into(),
             DiscordVolume => format!("{}%", c.discord_volume),
             MicVolume => format!("{}%", c.mic_volume),
@@ -627,6 +646,9 @@ fn next_device(list: &[(String, String)], current: &str, up: bool) -> String {
 fn device_name(list: &[(String, String)], id: &str) -> String {
     list.iter().find(|d| d.0 == id).map_or("Not plugged in", |d| &d.1).into()
 }
+
+const PLAYING_ON: &str = "Monitor I'm playing on";
+const ONLY_GAME: &str = "Only my game";
 
 /// Which of the choices for the sound of the PC is set.
 fn pc_sound(c: &Config) -> usize {
@@ -1703,7 +1725,7 @@ impl Painter<'_> {
                 }
                 self.slider(Bitrate, if draft.config.quality > 0 { "Highest bit rate" } else { "Bit rate" }, &draft, None);
                 self.dropdown(Quality, "Quality", true, &draft);
-                self.dropdown(Monitor, "Monitor", true, &draft);
+                self.dropdown(Monitor, "What to record", true, &draft);
                 self.dropdown(Resolution, "Resolution", true, &draft);
                 self.dropdown(Rate, "Frame rate", true, &draft);
                 // The game's own size has nothing to stretch.
@@ -1939,7 +1961,11 @@ impl Form {
     /// Lets the user pick from a list under it.
     fn choose(&self, item: Item) {
         match item {
-            Monitor => self.look_for_monitors(),
+            Monitor => {
+                self.look_for_monitors();
+                // So the list fits on the screen.
+                self.draft.borrow_mut().open = crate::game::open().into_iter().take(10).collect();
+            }
             MicDevice | PcDevice => self.look_for_sound_devices(),
             _ => {}
         }
@@ -3170,9 +3196,20 @@ mod tests {
     fn lists_start_with_the_one_chosen_in_windows() {
         let mut d = draft();
         d.monitors = vec![("1".into(), "One".into())];
+        assert_eq!(d.choices(Monitor).0, [("", "Whole screen"), (GAME, "Only my game")].map(|(id, name)| (id.into(), name.into())));
+        d.step(Monitor, true);
+        d.step(Monitor, true);
+        assert_eq!(d.label(Monitor), "Only my game");
+        d.step(Monitor, false);
+        d.monitors.push(("2".into(), "Two".into()));
         let (all, current) = d.choices(Monitor);
-        assert_eq!(all, [("", "Main monitor"), (ACTIVE, "Monitor of the game"), (GAME, "Only the game's window"), ("1", "One")].map(|(id, name)| (id.into(), name.into())));
+        assert_eq!(all, [("", "Main monitor"), (ACTIVE, "Monitor I'm playing on"), (GAME, "Only my game"), ("1", "One"), ("2", "Two")].map(|(id, name)| (id.into(), name.into())));
         assert_eq!(current, "");
+        d.open = vec![("cs2".into(), "Counter-Strike 2".into()), ("mc".into(), "Minecraft 1.21".into())];
+        d.choose(Monitor, "game:mc/Minecraft 1.20");
+        assert_eq!(config::chosen(&d.config.monitor), Some(("mc", "Minecraft 1.20")));
+        assert_eq!(d.choices(Monitor).0[3..].iter().map(|c| c.1.as_str()).collect::<Vec<_>>(), ["Minecraft 1.20", "Counter-Strike 2", "One", "Two"]);
+        assert_eq!(d.label(Monitor), "Minecraft 1.20");
         d.choose(Monitor, "1");
         assert_eq!((d.label(Monitor), d.label(MicDevice)), ("One".into(), "Windows default".into()));
         assert_eq!(d.choices(MicDevice).0.len(), 1);

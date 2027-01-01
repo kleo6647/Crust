@@ -2,11 +2,13 @@
 //! It only asks Windows about windows, never the game itself, so anti-cheat has nothing to see.
 
 use windows::Win32::Foundation::*;
+use std::sync::Mutex;
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
 use windows::Win32::System::Diagnostics::ToolHelp::*;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::PWSTR;
+use windows::core::{BOOL, PWSTR};
 
 /// Apps that can cover the whole screen without being a game, by file name.
 const NOT_GAMES: &[&str] = &[
@@ -27,6 +29,67 @@ pub struct Game {
     pub process: u32,
 }
 
+/// The file of the only game that is recorded. Empty for any game.
+static CHOSEN: Mutex<String> = Mutex::new(String::new());
+
+pub fn choose(file: &str) {
+    *CHOSEN.lock().unwrap() = file.into();
+}
+
+/// Like `current`, but when one game was chosen only that one, also in a window.
+pub fn recorded() -> Option<Game> {
+    let chosen = CHOSEN.lock().unwrap().clone();
+    if chosen.is_empty() {
+        return current();
+    }
+    unsafe {
+        let window = GetForegroundWindow();
+        let game = Game { window, process: process_of(window) };
+        (!window.is_invalid() && is_big(window) && game.file()? == chosen).then_some(game)
+    }
+}
+
+/// The open programs that may be games, as files and names. Looks at every window, so only for the settings.
+pub fn open() -> Vec<(String, String)> {
+    unsafe extern "system" fn add(window: HWND, found: LPARAM) -> BOOL {
+        unsafe {
+            let found = &mut *(found.0 as *mut Vec<(String, String)>);
+            let mut hidden = 0u32;
+            let _ = DwmGetWindowAttribute(window, DWMWA_CLOAKED, &mut hidden as *mut _ as _, 4);
+            let small = !IsIconic(window).as_bool() && !is_big(window);
+            let tool = GetWindowLongW(window, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 != 0;
+            let game = Game { window, process: process_of(window) };
+            if IsWindowVisible(window).as_bool()
+                && hidden == 0
+                && !small
+                && !tool
+                && game.process != GetCurrentProcessId()
+                && let (Some(name), Some(file)) = (game.name(), game.file())
+                && !NOT_GAMES.contains(&file.as_str())
+                && !found.iter().any(|f| f.0 == file)
+            {
+                found.push((file, name));
+            }
+            true.into()
+        }
+    }
+    let mut found = Vec::new();
+    let _ = unsafe { EnumWindows(Some(add), LPARAM(&mut found as *mut _ as isize)) };
+    found
+}
+
+fn process_of(window: HWND) -> u32 {
+    let mut process = 0;
+    unsafe { GetWindowThreadProcessId(window, Some(&mut process)) };
+    process
+}
+
+/// The picture that a game shows while it starts is not worth recording.
+fn is_big(window: HWND) -> bool {
+    let mut r = RECT::default();
+    unsafe { GetClientRect(window, &mut r) }.is_ok() && r.right >= 480 && r.bottom >= 360
+}
+
 /// The game in front, if there is one.
 pub fn current() -> Option<Game> {
     unsafe {
@@ -34,8 +97,7 @@ pub fn current() -> Option<Game> {
         if window.is_invalid() || !covers_screen(window) {
             return None;
         }
-        let mut process = 0;
-        GetWindowThreadProcessId(window, Some(&mut process));
+        let process = process_of(window);
         // Without a file name it can't be told apart from an app of Windows itself.
         let name = file_name(process)?;
         (process != GetCurrentProcessId() && !NOT_GAMES.contains(&name.as_str())).then_some(Game { window, process })
@@ -182,6 +244,14 @@ mod tests {
         ] {
             assert_eq!(clean(title).as_deref(), name, "{title}");
         }
+    }
+
+    #[test]
+    fn a_chosen_game_is_the_only_one() {
+        choose("no such game");
+        assert!(recorded().is_none());
+        choose("");
+        assert!(open().iter().all(|(file, name)| !NOT_GAMES.contains(&file.as_str()) && !name.is_empty()));
     }
 
     #[test]

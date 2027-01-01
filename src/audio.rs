@@ -262,7 +262,7 @@ impl Track {
                 self.devices = Some(unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)? });
             }
             if self.game_only {
-                self.game = game::current().or(self.game.take().filter(Game::is_running));
+                self.game = game::recorded().or(self.game.take().filter(Game::is_running));
             }
             if let Some(game) = self.game {
                 let id = format!("game {}", game.process);
