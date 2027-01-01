@@ -560,7 +560,16 @@ fn open_settings() {
 /// Starts another process of this app.
 fn start_again(arguments: &[&str]) -> std::result::Result<(), String> {
     let app = own_path().map_err(|e| e.to_string())?;
-    std::process::Command::new(app).args(arguments).spawn().map(|_| ()).map_err(|e| e.to_string())
+    // A window app may have no valid input or output, and Windows then refuses to start another one with "The request is
+    // not supported". It writes nothing, so it gets empty ones.
+    std::process::Command::new(app)
+        .args(arguments)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 
 /// Tells about a new version at every start, and once a day while it keeps running. Never during a game.

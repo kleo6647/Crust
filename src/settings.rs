@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Graphics::GdiPlus::{
@@ -25,6 +26,8 @@ use windows::Win32::Graphics::GdiPlus::{
 use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::Storage::FileSystem::FileTimeToLocalFileTime;
+use windows::Win32::System::Time::FileTimeToSystemTime;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -186,10 +189,20 @@ enum Item {
     Play(usize),
     /// Copies it for Discord.
     ForDiscord(usize),
-    /// Asks first, then deletes it for good, not to the Recycle Bin.
-    Delete(usize),
-    /// Deletes only the Discord copy of a clip.
-    DeleteCopy(usize),
+    /// Opens the list of the other actions: rename, delete, and delete the Discord copy.
+    Menu(usize),
+    /// The name box of the clip that is being renamed. Clicking it moves the caret or chooses text.
+    RenameField(usize),
+    /// The pencil in the name box of a clip that is being renamed.
+    Rename(usize),
+    /// Saves the new name.
+    RenameOk(usize),
+    /// Cancels renaming, or keeps the old name.
+    RenameCancel(usize),
+    /// Deletes the clip for good, after "Delete forever?".
+    DeleteOk(usize),
+    /// Keeps the clip, after "Delete forever?".
+    DeleteCancel(usize),
     /// Opens it to cut it shorter.
     Trim(usize),
     /// The picture: plays what will be kept.
@@ -360,14 +373,17 @@ impl Layout {
                 _ => [r - 132, t, r, t + 32],
             };
         }
-        if let Play(n) | ForDiscord(n) | Delete(n) | DeleteCopy(n) | Trim(n) = item {
+        if let Play(n) | ForDiscord(n) | Menu(n) | Trim(n) | RenameField(n) | Rename(n) | RenameOk(n) | RenameCancel(n) | DeleteOk(n) | DeleteCancel(n) = item {
             let [l, t, r, b] = self.card(n);
-            let icons = b - CAPTION + 9;
+            let (icons, below) = (b - CAPTION + 9, b - CAPTION);
             return match item {
-                Delete(_) => [r - 26, icons, r, icons + 28],
+                Menu(_) => [r - 26, icons, r, icons + 28],
                 ForDiscord(_) => [r - 54, icons, r - 28, icons + 28],
                 Trim(_) => [r - 82, icons, r - 56, icons + 28],
-                DeleteCopy(_) => [r - 110, icons, r - 84, icons + 28],
+                RenameField(_) => [l, below + 4, r - 58, below + 28],
+                Rename(_) => [l + 1, below + 4, l + 25, below + 28],
+                RenameOk(_) | DeleteOk(_) => [r - 54, icons, r - 28, icons + 28],
+                RenameCancel(_) | DeleteCancel(_) => [r - 26, icons, r, icons + 28],
                 _ => [l, t, r, b],
             };
         }
@@ -663,26 +679,155 @@ fn set_pc_sound(c: &mut Config, choice: usize) {
     (c.pc_sound, c.game_only, c.discord_sound) = (choice < 3, choice == 1 || choice == 2, choice == 1);
 }
 
-/// Splits "VALORANT 2026-12-28 08-36-38" into the game and a friendly time. None for a renamed clip.
-fn name_and_time(name: &str, today: (i32, i32, i32)) -> Option<(&str, String)> {
-    if let Some((name, _)) = name.split_once(trim::MARK) {
-        // Only the day, because there is no room for more.
-        return name_and_time(name, today).map(|(game, time)| (game, format!("Trimmed  {}", time.split([',']).next().unwrap().split("  ").next().unwrap())));
-    }
-    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+/// What the list shows as the name of a clip, and whether its file name has the mark of a cut clip.
+fn shown_name(stem: &str) -> (&str, bool) {
+    let (base, trimmed) = match stem.rsplit_once(trim::MARK) {
+        Some((before, rest)) if cut_again(rest) && !before.is_empty() => (before, true),
+        _ => (stem, false),
+    };
+    let name = match clock(base) {
+        Some((game, ..)) if !game.is_empty() => game,
+        _ => base,
+    };
+    (&stem[..name.len()], trimmed)
+}
+
+/// The game, the day and the time in a name that Crust made.
+fn clock(name: &str) -> Option<(&str, (i32, i32, i32), (i32, i32))> {
     let mut parts = name.rsplitn(3, ' ');
     let (time, date, game) = (parts.next()?, parts.next()?, parts.next()?);
     let numbers = |s: &str| s.split('-').map(|n| n.parse::<i32>().ok()).collect::<Option<Vec<_>>>();
     let [year, month, day] = numbers(date)?[..] else { return None };
     let [hour, minute, _] = numbers(time)?[..] else { return None };
-    let name = MONTHS.get(usize::try_from(month - 1).ok()?)?;
-    let day = match days(today) - days((year, month, day)) {
+    let good = (1..=12).contains(&month) && (1..=31).contains(&day) && (0..24).contains(&hour) && (0..60).contains(&minute);
+    good.then_some((game, (year, month, day), (hour, minute)))
+}
+
+/// Whether what follows the mark of a cut clip is nothing or " (2)" and so on.
+fn cut_again(rest: &str) -> bool {
+    rest.is_empty()
+        || rest.strip_prefix(" (").and_then(|r| r.strip_suffix(')')).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The day of a date in a friendly form.
+fn day_name((year, month, day): (i32, i32, i32), today: (i32, i32, i32)) -> String {
+    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let name = MONTHS.get(usize::try_from(month - 1).unwrap_or(99)).copied().unwrap_or("");
+    match days(today) - days((year, month, day)) {
         0 => "Today".into(),
         1 => "Yesterday".into(),
         _ if year == today.0 => format!("{name} {day}"),
         _ => format!("{name} {day}, {year}"),
-    };
-    Some((game, format!("{day}  {hour:02}:{minute:02}")))
+    }
+}
+
+/// When a file was created, in local time: year, month, day, hour and minute.
+fn local_time(time: SystemTime) -> Option<(i32, i32, i32, i32, i32)> {
+    let since = time.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+    // Windows counts from 1601, in steps of 100 ns.
+    let ticks = since.checked_add(11_644_473_600)?.checked_mul(10_000_000)?;
+    unsafe {
+        let utc = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
+        let mut local = FILETIME::default();
+        FileTimeToLocalFileTime(&utc, &mut local).ok()?;
+        let mut clock = SYSTEMTIME::default();
+        FileTimeToSystemTime(&local, &mut clock).ok()?;
+        Some((clock.wYear as i32, clock.wMonth as i32, clock.wDay as i32, clock.wHour as i32, clock.wMinute as i32))
+    }
+}
+
+/// The small line under the name of a clip: the day and time it was created. A cut clip says "Trimmed" first.
+fn made_at(time: Option<(i32, i32, i32, i32, i32)>, today: (i32, i32, i32), trimmed: bool) -> String {
+    let Some((year, month, day, hour, minute)) = time else { return if trimmed { "Trimmed".into() } else { String::new() } };
+    let day = day_name((year, month, day), today);
+    if trimmed { format!("Trimmed  {day}") } else { format!("{day}  {hour:02}:{minute:02}") }
+}
+
+/// The name box of a clip: the name being typed, the caret, and the chosen text, if any.
+#[derive(Clone)]
+struct Rename {
+    clip: PathBuf,
+    text: Vec<char>,
+    /// Where the next letter goes, from 0 to the end of the text.
+    caret: usize,
+    /// The other end of the chosen text, when the caret is at one end of it.
+    anchor: Option<usize>,
+}
+
+impl Rename {
+    /// Starts with all of the name chosen, so typing gives a new name at once.
+    fn new(clip: PathBuf, name: &str) -> Self {
+        let text: Vec<char> = name.chars().collect();
+        let caret = text.len();
+        Rename { clip, text, caret, anchor: Some(0) }
+    }
+
+    fn text(&self) -> String {
+        self.text.iter().collect()
+    }
+
+    /// The chosen part, from its start to its end.
+    fn chosen(&self) -> Option<(usize, usize)> {
+        let at = self.anchor?;
+        let (from, to) = (at.min(self.caret), at.max(self.caret));
+        (from < to).then_some((from, to))
+    }
+
+    fn choose_all(&mut self) {
+        self.anchor = Some(0);
+        self.caret = self.text.len();
+    }
+
+    /// Removes the chosen text. False when nothing is chosen.
+    fn remove_chosen(&mut self) -> bool {
+        let Some((from, to)) = self.chosen() else { return false };
+        self.text.drain(from..to);
+        self.caret = from;
+        self.anchor = None;
+        true
+    }
+
+    fn insert(&mut self, c: char) {
+        self.remove_chosen();
+        if self.text.len() < 120 {
+            self.text.insert(self.caret, c);
+            self.caret += 1;
+        }
+        self.anchor = None;
+    }
+
+    fn backspace(&mut self) {
+        if !self.remove_chosen() && self.caret > 0 {
+            self.caret -= 1;
+            self.text.remove(self.caret);
+        }
+    }
+
+    fn delete(&mut self) {
+        if !self.remove_chosen() && self.caret < self.text.len() {
+            self.text.remove(self.caret);
+        }
+    }
+
+    /// Moves the caret. With Shift held, the chosen text grows from where the caret was.
+    fn go(&mut self, to: usize, keep: bool) {
+        if keep {
+            self.anchor.get_or_insert(self.caret);
+        } else {
+            self.anchor = None;
+        }
+        self.caret = to.min(self.text.len());
+    }
+
+    /// The first letter to show, so the caret or the start of the chosen text stays in view.
+    fn first_shown(&self, widest: i32, measure: impl Fn(&[char]) -> i32) -> usize {
+        let at = self.chosen().map_or(self.caret, |(from, _)| from);
+        let mut first = at;
+        while first > 0 && measure(&self.text[first - 1..at]) <= widest {
+            first -= 1;
+        }
+        first
+    }
 }
 
 /// The game of a clip has a folder of its own in the folder for clips.
@@ -814,6 +959,8 @@ struct Form {
     window: HWND,
     /// The size of the video while the user types it.
     typed: RefCell<Option<String>>,
+    /// The clip that is being renamed, with the name box it shows.
+    renaming: RefCell<Option<Rename>>,
     /// The scale of the monitor it is on.
     dpi: Cell<i32>,
     /// The size in pixels.
@@ -856,6 +1003,8 @@ struct Form {
     sure: Cell<bool>,
     /// How big every clip is, in bytes.
     clip_sizes: RefCell<Vec<u64>>,
+    /// When every clip was created.
+    clip_times: RefCell<Vec<SystemTime>>,
     /// The games that have clips, and the one whose clips are shown. Empty for all of them.
     games: RefCell<Vec<String>>,
     game: RefCell<String>,
@@ -957,6 +1106,7 @@ pub fn open(
             keyboard: Cell::new(false),
             dragging: Cell::new(None),
             typed: RefCell::new(None),
+            renaming: RefCell::default(),
             listening: Cell::new(None),
             clips: RefCell::default(),
             pictures: Pictures::default(),
@@ -966,6 +1116,7 @@ pub fn open(
             chosen: RefCell::default(),
             sure: Cell::new(false),
             clip_sizes: RefCell::default(),
+            clip_times: RefCell::default(),
             games: RefCell::default(),
             game: RefCell::default(),
             hdr: Cell::default(),
@@ -1094,6 +1245,46 @@ impl Painter<'_> {
             SetTextColor(self.dc, color(rgb));
             DrawTextW(self.dc, &mut text, &mut rect, format | DT_NOPREFIX);
         }
+    }
+
+    /// Draws the name in a rename box: chosen text has a colored back, and the caret is a line after it.
+    fn rename_text(&self, area @ [l, t, r, b]: [i32; 4], rename: &Rename) {
+        let (left, right, top, bottom) = (self.px(l), self.px(r), self.px(t), self.px(b));
+        unsafe {
+            SelectObject(self.dc, self.form.fonts.get()[PLAIN].into());
+        }
+        let measure = |chars: &[char]| -> i32 {
+            let wide: Vec<u16> = chars.iter().collect::<String>().encode_utf16().collect();
+            let mut size = SIZE::default();
+            unsafe { let _ = GetTextExtentPoint32W(self.dc, &wide, &mut size); }
+            size.cx
+        };
+        let fill = |[l, t, r, b]: [i32; 4], rgb: u32| unsafe {
+            let brush = CreateSolidBrush(color(rgb));
+            FillRect(self.dc, &RECT { left: l, top: t, right: r, bottom: b }, brush);
+            let _ = DeleteObject(brush.into());
+        };
+        let line = (self.form.dpi.get() / 96).max(1);
+        let caret = |x: i32| fill([x, top + 3, x + line, bottom - 3], WHITE);
+        if rename.text.is_empty() {
+            self.text("New name", area, PLAIN, DIM, DT_VCENTER | DT_SINGLELINE);
+            return caret(left);
+        }
+        let first = rename.first_shown(right - left, &measure);
+        if let Some((from, to)) = rename.chosen() {
+            let (from, to) = (from.max(first), to.max(first));
+            if from < to {
+                let x0 = left + measure(&rename.text[first..from]);
+                let x1 = (left + measure(&rename.text[first..to])).min(right);
+                if x0 < x1 {
+                    fill([x0, top + 2, x1, bottom - 2], ACCENT);
+                }
+            }
+        }
+        let visible: String = rename.text[first..].iter().collect();
+        self.text(&visible, area, PLAIN, WHITE, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        let x = left + measure(&rename.text[first..rename.caret.max(first)]);
+        caret(x.min(right - line).max(left));
     }
 
     /// Smooth filled circle.
@@ -1424,6 +1615,7 @@ impl Painter<'_> {
         let shots = self.at.shots;
         let clips = self.form.clips.borrow();
         let chosen = self.form.chosen.borrow();
+        let renaming = self.form.renaming.borrow().clone();
         let today = unsafe { GetLocalTime() };
         let today = (today.wYear as i32, today.wMonth as i32, today.wDay as i32);
         for (n, path) in clips.iter().enumerate() {
@@ -1452,45 +1644,53 @@ impl Painter<'_> {
                 self.circle(x, y, 17, SIDE);
                 self.text("\u{E768}", [x - 16, y - 17, x + 18, y + 17], ICON, WHITE, CENTER);
             }
+            // The card that is being renamed shows a name box instead.
+            if let Some(rename) = renaming.as_ref().filter(|rename| &rename.clip == path) {
+                let field = self.at.area(RenameField(n));
+                self.round(field, 6, SIDE, true);
+                self.round(field, 6, ACCENT, false);
+                self.clip_icon(Rename(n), ACCENT);
+                self.rename_text([field[0] + 25, field[1], field[2] - 4, field[3]], rename);
+                self.text("Enter to save", [l, below + 30, r, below + 44], SMALL, DIM, DT_VCENTER | DT_SINGLELINE);
+                self.clip_icon(RenameOk(n), if self.hover(RenameOk(n)) { ACCENT } else { WHITE });
+                self.clip_icon(RenameCancel(n), if self.hover(RenameCancel(n)) { ERROR } else { DIM });
+                continue;
+            }
             let file = path.file_stem().unwrap_or_default().to_string_lossy();
-            let (name, time) = name_and_time(&file, today).unwrap_or((&file, String::new()));
+            let (name, trimmed) = shown_name(&file);
+            let time = made_at(self.form.clip_times.borrow().get(n).and_then(|made| local_time(*made)), today, trimmed);
             // The small line also tells what the icon under the mouse does.
             let asking = self.form.deleting.get() == Some(n);
-            let (copy, delete) = (self.hover(ForDiscord(n)), self.hover(Delete(n)));
+            let (copy, more) = (self.hover(ForDiscord(n)), self.hover(Menu(n)));
             let cut = self.hover(Trim(n));
-            let (has_copy, delete_copy) = (self.form.copies.borrow().get(n) == Some(&true), self.hover(DeleteCopy(n)));
+            let has_copy = self.form.copies.borrow().get(n) == Some(&true);
             let (small, rgb) = match () {
                 _ if asking => ("Delete forever?", ERROR),
                 _ if cut => ("Trim", ACCENT),
-                _ if delete => ("Delete", ERROR),
-                _ if delete_copy => ("Delete copy", ERROR),
+                _ if more => ("More", ACCENT),
                 _ if copy && has_copy => ("For Discord", ACCENT),
                 _ if copy && shots => ("Copy", ACCENT),
                 _ if copy => ("Copy for Discord", ACCENT),
                 _ => (time.as_str(), DIM),
             };
             let line = DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS;
-            let end = if chosen.is_some() { r } else if shots { r - 58 } else if has_copy { r - 114 } else { r - 86 };
+            let end = if chosen.is_some() { r } else if shots { r - 58 } else { r - 86 };
             self.text(name, [l, below + 5, end, below + 25], PLAIN, TEXT, line);
             self.text(small, [l, below + 25, end, below + 42], SMALL, rgb, line);
             if chosen.is_some() {
                 continue;
             }
-            if has_copy {
-                // The copy icon with a small cross on its corner.
-                let area = self.at.area(DeleteCopy(n));
-                let rgb = if delete_copy { ERROR } else { DIM };
-                self.clip_icon(DeleteCopy(n), rgb);
-                let (x, y) = (area[2] - 7, area[3] - 8);
-                self.circle(x, y, 6, BACK);
-                self.lines(&[(x - 3, y - 3), (x + 3, y + 3)], rgb);
-                self.lines(&[(x + 3, y - 3), (x - 3, y + 3)], rgb);
+            if asking {
+                // The tick deletes it for good. The cross keeps it.
+                self.clip_icon(DeleteOk(n), if self.hover(DeleteOk(n)) { ERROR } else { WHITE });
+                self.clip_icon(DeleteCancel(n), if self.hover(DeleteCancel(n)) { ACCENT } else { DIM });
+                continue;
             }
             if !shots {
                 self.clip_icon(Trim(n), if cut { ACCENT } else { DIM });
             }
             self.clip_icon(ForDiscord(n), if copy { ACCENT } else { DIM });
-            self.clip_icon(Delete(n), if asking || delete { ERROR } else { DIM });
+            self.clip_icon(Menu(n), if more { ACCENT } else { DIM });
         }
         match clips.len() {
             0 => {}
@@ -1541,8 +1741,9 @@ impl Painter<'_> {
         let scale = 18.0 / 24.0 * self.form.dpi.get() as f32 / 96.0;
         let (left, top) = (self.px((l + r) / 2 - 9) as f32, self.px((t + b) / 2 - 9) as f32);
         unsafe {
-            let mut pen = std::ptr::null_mut();
+            let (mut pen, mut brush) = (std::ptr::null_mut(), std::ptr::null_mut());
             GdipCreatePen1(0xFF000000 | rgb, 1.7 * scale, UnitPixel, &mut pen);
+            GdipCreateSolidFill(0xFF000000 | rgb, &mut brush);
             GdipSetPenLineCap197819(pen, LineCapRound, LineCapRound, DashCapFlat);
             GdipSetPenLineJoin(pen, LineJoinRound);
             let lines = |points: &[(f32, f32)]| {
@@ -1558,10 +1759,23 @@ impl Painter<'_> {
                     lines(&[(8.7, 8.6), (20.0, 17.6)]);
                     lines(&[(8.7, 15.4), (20.0, 6.4)]);
                 }
-                Delete(_) => {
-                    lines(&[(4.5, 7.0), (19.5, 7.0)]);
-                    lines(&[(9.5, 7.0), (9.5, 4.0), (14.5, 4.0), (14.5, 7.0)]);
-                    lines(&[(6.5, 7.0), (7.3, 20.0), (16.7, 20.0), (17.5, 7.0)]);
+                // Three dots in a row.
+                Menu(_) => {
+                    for x in [6.3, 12.0, 17.7] {
+                        GdipFillEllipse(self.graphics, brush as _, left + (x - 1.4) * scale, top + 10.6 * scale, 2.8 * scale, 2.8 * scale);
+                    }
+                }
+                // A pencil, on a slant.
+                Rename(_) => {
+                    lines(&[(4.5, 19.5), (5.5, 15.0), (15.0, 5.5), (18.5, 9.0), (9.0, 18.5), (4.5, 19.5)]);
+                    lines(&[(12.5, 8.0), (16.0, 11.5)]);
+                }
+                // A tick.
+                RenameOk(_) | DeleteOk(_) => lines(&[(4.5, 12.5), (9.5, 17.5), (19.5, 6.5)]),
+                // A cross.
+                RenameCancel(_) | DeleteCancel(_) => {
+                    lines(&[(6.0, 6.0), (18.0, 18.0)]);
+                    lines(&[(18.0, 6.0), (6.0, 18.0)]);
                 }
                 _ => {
                     let path = crate::popup::rounded(left + 9.0 * scale, top + 9.0 * scale, 11.0 * scale, 11.0 * scale, 2.8 * scale);
@@ -1570,6 +1784,7 @@ impl Painter<'_> {
                     lines(&[(5.6, 15.0), (4.6, 14.4), (4.0, 13.2), (4.0, 6.8), (4.8, 4.8), (6.8, 4.0), (13.2, 4.0), (14.4, 4.6), (15.0, 5.6)]);
                 }
             }
+            GdipDeleteBrush(brush as _);
             GdipDeletePen(pen);
         }
     }
@@ -1887,13 +2102,22 @@ impl Form {
         if page == CLIPS && choosing {
             items.extend((0..self.clips.borrow().len()).map(Play).chain([SelectAll, SelectStop, DeleteSelected]).map(|i| (i, at.area(i))));
         } else if page == CLIPS {
-            if !self.clips.borrow().is_empty() {
-                items.push((Select, at.area(Select)));
-            }
-            for n in 0..self.clips.borrow().len() {
-                items.extend([Play(n), Trim(n), ForDiscord(n), Delete(n)].into_iter().filter(|i| !at.shots || *i != Trim(n)).map(|i| (i, at.area(i))));
-                if self.copies.borrow().get(n) == Some(&true) {
-                    items.push((DeleteCopy(n), at.area(DeleteCopy(n))));
+            if let Some(rename) = &*self.renaming.borrow() {
+                if let Some(n) = self.clips.borrow().iter().position(|c| c == &rename.clip) {
+                    items.extend([RenameField(n), RenameOk(n), RenameCancel(n)].map(|i| (i, at.area(i))));
+                }
+            } else {
+                if !self.clips.borrow().is_empty() {
+                    items.push((Select, at.area(Select)));
+                }
+                let deleting = self.deleting.get();
+                for n in 0..self.clips.borrow().len() {
+                    let icons: Vec<_> = if deleting == Some(n) {
+                        vec![Play(n), DeleteOk(n), DeleteCancel(n)]
+                    } else {
+                        [Play(n), Trim(n), ForDiscord(n), Menu(n)].into_iter().filter(|i| !at.shots || *i != Trim(n)).collect()
+                    };
+                    items.extend(icons.into_iter().map(|i| (i, at.area(i))));
                 }
             }
         }
@@ -1914,7 +2138,7 @@ impl Form {
         let clips = HEADER_HEIGHT..self.layout().bottom();
         // The last one, because the icons are on top of their card.
         self.items().into_iter().rfind(|(i, [l, t, r, b])| {
-            (*l..*r).contains(&x) && (*t..*b).contains(&y) && (!matches!(i, Select | Play(_) | Trim(_) | ForDiscord(_) | Delete(_) | DeleteCopy(_)) || clips.contains(&y))
+            (*l..*r).contains(&x) && (*t..*b).contains(&y) && (!matches!(i, Select | Play(_) | Trim(_) | ForDiscord(_) | Menu(_) | RenameField(_) | RenameOk(_) | RenameCancel(_) | DeleteOk(_) | DeleteCancel(_)) || clips.contains(&y))
         })
     }
 
@@ -1982,12 +2206,17 @@ impl Form {
         }
     }
 
-    /// Shows a list of ids and names under an item. Returns which one was clicked.
-    fn pick(&self, item: Item, all: &[(String, String)], current: &str) -> Option<usize> {
+    /// Where a control is on the screen, for a list under it.
+    fn under(&self, item: Item) -> RECT {
         let [l, t, r, b] = self.layout().area(item).map(|n| n * self.dpi.get() / 96);
         let mut corner = POINT { x: l, y: t };
         let _ = unsafe { ClientToScreen(self.window, &mut corner) };
-        let under = RECT { left: corner.x, top: corner.y, right: corner.x + r - l, bottom: corner.y + b - t + 3 * self.dpi.get() / 96 };
+        RECT { left: corner.x, top: corner.y, right: corner.x + r - l, bottom: corner.y + b - t + 3 * self.dpi.get() / 96 }
+    }
+
+    /// Shows a list of ids and names under an item. Returns which one was clicked.
+    fn pick(&self, item: Item, all: &[(String, String)], current: &str) -> Option<usize> {
+        let under = self.under(item);
         let mark = |id: &str| if id == current { "\u{2713}" } else { "" }.to_string();
         let entries: Vec<_> = all.iter().enumerate().map(|(n, (id, name))| (n + 1, name.clone(), mark(id))).collect();
         // Messages of this window go on meanwhile, so nothing may be borrowed here.
@@ -2077,11 +2306,17 @@ impl Form {
         if !games.contains(&game) {
             game.clear();
         }
-        let shown = all.into_iter().filter(|c| game.is_empty() || game_of(&c.0, &output).as_ref() == Some(&*game));
-        let (clips, sizes) = shown.unzip();
+        let shown: Vec<_> = all.into_iter().filter(|c| game.is_empty() || game_of(&c.0, &output).as_ref() == Some(&*game)).collect();
         drop(game);
+        let (mut clips, mut sizes, mut times) = (Vec::new(), Vec::new(), Vec::new());
+        for (path, size, made) in shown {
+            clips.push(path);
+            sizes.push(size);
+            times.push(made);
+        }
         self.clips.replace(clips);
         self.clip_sizes.replace(sizes);
+        self.clip_times.replace(times);
         self.games.replace(games);
         self.look_for_copies();
         // The list may have moved.
@@ -2292,6 +2527,35 @@ impl Form {
         (x * 96 / self.dpi.get(), y * 96 / self.dpi.get())
     }
 
+    /// Where the caret goes in the name box of clip `n` for the mouse at `x`.
+    fn caret_at(&self, n: usize, x: i32) -> usize {
+        let Some(rename) = self.renaming.borrow().clone() else { return 0 };
+        let [l, _, r, _] = self.layout().card(n);
+        let px = |n: i32| n * self.dpi.get() / 96;
+        let (left, right, x) = (px(l + 25), px(r - 62), px(x));
+        unsafe {
+            let dc = GetDC(Some(self.window));
+            let old = SelectObject(dc, self.fonts.get()[PLAIN].into());
+            let measure = |chars: &[char]| -> i32 {
+                let wide: Vec<u16> = chars.iter().collect::<String>().encode_utf16().collect();
+                let mut size = SIZE::default();
+                let _ = GetTextExtentPoint32W(dc, &wide, &mut size);
+                size.cx
+            };
+            let first = rename.first_shown(right - left, &measure);
+            let mut best = (i32::MAX, rename.caret);
+            for at in first..=rename.text.len() {
+                let near = (left + measure(&rename.text[first..at]) - x).abs();
+                if near < best.0 {
+                    best = (near, at);
+                }
+            }
+            SelectObject(dc, old);
+            ReleaseDC(Some(self.window), dc);
+            best.1
+        }
+    }
+
     fn mouse_down(&self, (x, y): (i32, i32)) {
         self.keyboard.set(false);
         self.rest_on(None);
@@ -2320,6 +2584,16 @@ impl Form {
                 self.dragging.set(Some(item));
                 unsafe { SetCapture(self.window) };
             }
+            // The name box: a click puts the caret there, and a drag chooses text.
+            Some((RenameField(n), _)) => {
+                let at = self.caret_at(n, x);
+                if let Some(rename) = self.renaming.borrow_mut().as_mut() {
+                    rename.caret = at;
+                    rename.anchor = Some(at);
+                }
+                self.dragging.set(Some(RenameField(n)));
+                unsafe { SetCapture(self.window) };
+            }
             Some((item, _)) => self.press(item),
             None => {}
         }
@@ -2340,6 +2614,13 @@ impl Form {
                 t.view.lock().unwrap().held = true;
             }
             self.move_end(item, |v| (x - self.grab.get() - l) as i64 * v.length / (r - l) as i64);
+            return self.redraw();
+        }
+        if let Some(RenameField(n)) = self.dragging.get() {
+            let at = self.caret_at(n, x);
+            if let Some(rename) = self.renaming.borrow_mut().as_mut() {
+                rename.caret = at;
+            }
             return self.redraw();
         }
         if let Some(item) = self.dragging.get() {
@@ -2364,6 +2645,14 @@ impl Form {
     fn mouse_up(&self) {
         if let Some(item) = self.dragging.take() {
             let _ = unsafe { ReleaseCapture() };
+            if let RenameField(_) = item {
+                // A click that did not move only puts the caret there.
+                if let Some(rename) = self.renaming.borrow_mut().as_mut()
+                    && rename.chosen().is_none()
+                {
+                    rename.anchor = None;
+                }
+            }
             if let Some(t) = &mut *self.trim.borrow_mut() {
                 t.let_go();
             }
@@ -2377,7 +2666,8 @@ impl Form {
 
     fn press(&self, item: Item) {
         // Anything but the same clip's bin is a no.
-        let (deleting, sure) = (self.deleting.take(), self.sure.take());
+        self.deleting.take();
+        let sure = self.sure.take();
         match item {
             Select => {
                 self.error.borrow_mut().clear();
@@ -2412,20 +2702,24 @@ impl Form {
                     }
                 }
             }
-            Delete(n) if deleting == Some(n) => {
-                let clip = self.clips.borrow()[n].clone();
-                *self.error.borrow_mut() = delete(&files_of(&clip)).err().unwrap_or_default();
+            Menu(n) => self.clip_menu(n),
+            RenameOk(_) => drop(self.finish_rename()),
+            RenameCancel(_) => {
+                self.renaming.replace(None);
+                self.error.borrow_mut().clear();
+            }
+            DeleteOk(n) => {
+                let clip = self.clips.borrow().get(n).cloned();
+                if let Some(clip) = clip {
+                    *self.error.borrow_mut() = delete(&files_of(&clip)).err().unwrap_or_default();
+                }
                 self.look_for_clips();
                 self.focus.set(None);
-            }
-            Delete(n) => self.deleting.set(Some(n)),
-            // No need to ask, because another one can be made.
-            DeleteCopy(n) => {
-                let copy = crate::small::copy_name(&self.clips.borrow()[n]);
-                *self.error.borrow_mut() = delete(&[copy]).err().unwrap_or_default();
-                self.look_for_copies();
                 self.hover.set(None);
+            }
+            DeleteCancel(_) => {
                 self.focus.set(None);
+                self.hover.set(None);
             }
             Minimize => {
                 let _ = unsafe { ShowWindow(self.window, SW_MINIMIZE) };
@@ -2535,6 +2829,74 @@ impl Form {
         self.redraw();
     }
 
+    /// The list under the three dots of a clip: rename, delete, and delete its Discord copy.
+    fn clip_menu(&self, n: usize) {
+        let has_copy = self.copies.borrow().get(n) == Some(&true);
+        let mut entries = vec![(1, "Rename".to_string(), String::new()), (2, "Delete".to_string(), String::new())];
+        if has_copy {
+            entries.push((3, "Delete Discord copy".to_string(), String::new()));
+        }
+        let under = self.under(Menu(n));
+        let picked = crate::menu::show(&entries, Some(under)).unwrap_or_else(|| crate::windows_menu(self.window, &entries));
+        match picked {
+            1 => self.start_rename(n),
+            2 => {
+                // The card then shows a tick to delete it for good and a cross to keep it.
+                self.deleting.set(Some(n));
+                self.focus.set(None);
+                self.hover.set(None);
+            }
+            3 => {
+                let copy = crate::small::copy_name(&self.clips.borrow()[n]);
+                *self.error.borrow_mut() = delete(&[copy]).err().unwrap_or_default();
+                self.look_for_copies();
+                self.hover.set(None);
+                self.focus.set(None);
+            }
+            _ => {}
+        }
+    }
+
+    /// Shows a name box on a clip, with the whole name of its file in it.
+    fn start_rename(&self, n: usize) {
+        let clip = self.clips.borrow()[n].clone();
+        let stem = clip.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        self.renaming.replace(Some(Rename::new(clip, &stem)));
+        self.error.borrow_mut().clear();
+        self.focus.set(None);
+        self.hover.set(None);
+    }
+
+    /// Saves the new name of the clip that is being renamed. False when the name can't be used.
+    fn finish_rename(&self) -> bool {
+        let rename = self.renaming.borrow().clone();
+        let Some(rename) = rename else { return true };
+        let typed = rename.text();
+        let old = rename.clip.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        let name = typed.trim();
+        if name == old {
+            self.renaming.replace(None);
+            self.error.borrow_mut().clear();
+            self.redraw();
+            return true;
+        }
+        let result = check_name(name).and_then(|()| rename_files(&rename.clip, name));
+        match result {
+            Ok(()) => {
+                self.renaming.replace(None);
+                self.error.borrow_mut().clear();
+                self.look_for_clips();
+                self.redraw();
+                true
+            }
+            Err(e) => {
+                *self.error.borrow_mut() = e;
+                self.redraw();
+                false
+            }
+        }
+    }
+
     fn stop_choosing(&self) {
         if self.gallery() {
             self.chosen.replace(None);
@@ -2570,6 +2932,15 @@ impl Form {
     }
 
     fn type_letter(&self, letter: u32) {
+        if let Some(rename) = self.renaming.borrow_mut().as_mut() {
+            if let Some(c) = char::from_u32(letter)
+                && !c.is_control()
+            {
+                rename.insert(c);
+                self.redraw();
+            }
+            return;
+        }
         if let Some(text) = &mut *self.typed.borrow_mut() {
             match char::from_u32(letter) {
                 Some('\u{8}') => drop(text.pop()),
@@ -2582,6 +2953,40 @@ impl Form {
     }
 
     fn key(&self, vk: VIRTUAL_KEY) {
+        if self.renaming.borrow().is_some() {
+            let down = |k: VIRTUAL_KEY| unsafe { GetKeyState(k.0 as i32) } < 0;
+            let (shift, ctrl) = (down(VK_SHIFT), down(VK_CONTROL));
+            match vk {
+                VK_ESCAPE => {
+                    self.renaming.replace(None);
+                    self.error.borrow_mut().clear();
+                }
+                VK_RETURN | VK_TAB => drop(self.finish_rename()),
+                _ => {
+                    let mut borrowing = self.renaming.borrow_mut();
+                    if let Some(rename) = borrowing.as_mut() {
+                        let len = rename.text.len();
+                        match vk {
+                            VK_BACK => rename.backspace(),
+                            VK_DELETE => rename.delete(),
+                            VK_LEFT => {
+                                let to = if shift { rename.caret.saturating_sub(1) } else { rename.chosen().map_or(rename.caret.saturating_sub(1), |(from, _)| from) };
+                                rename.go(to, shift);
+                            }
+                            VK_RIGHT => {
+                                let to = if shift { (rename.caret + 1).min(len) } else { rename.chosen().map_or((rename.caret + 1).min(len), |(_, to)| to) };
+                                rename.go(to, shift);
+                            }
+                            VK_HOME => rename.go(0, shift),
+                            VK_END => rename.go(len, shift),
+                            VK_A if ctrl => rename.choose_all(),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            return self.redraw();
+        }
         if self.typed.borrow().is_some() {
             match vk {
                 VK_ESCAPE => {
@@ -2621,7 +3026,7 @@ impl Form {
                 };
                 self.focus.set(Some(items[at]));
                 self.keyboard.set(true);
-                if let item @ (Play(_) | Trim(_) | ForDiscord(_) | Delete(_) | DeleteCopy(_)) = items[at] {
+                if let item @ (Play(_) | Trim(_) | ForDiscord(_) | Menu(_) | RenameField(_) | RenameOk(_) | RenameCancel(_) | DeleteOk(_) | DeleteCancel(_)) = items[at] {
                     // Scrolls to it.
                     let layout = self.layout();
                     let [_, t, _, b] = layout.area(item);
@@ -2632,7 +3037,7 @@ impl Form {
             (VK_LEFT | VK_RIGHT, Some(item @ (Length | Quality | Monitor | Resolution | Rate | Bitrate | MicVolume | PcVolume | DiscordVolume | OwnVolume | MicDevice | PcDevice | Storage | DiscordFormat | PcSound | MicFile))) => {
                 self.draft.borrow_mut().step(item, vk == VK_RIGHT)
             }
-            (VK_SPACE | VK_RETURN, Some(item @ (Page(_) | Quality | Resolution | Storage | DiscordFormat | PcSound | Rate | Monitor | MicDevice | PcDevice | Stretch | Hevc | Mouse | Mic | MicFile | DesktopFolder | Startup | Auto | Status | Boost | SaveKey | RecordKey | OnOffKey | DiscordKey | MicKey | ShotKey | Browse | Recorders | Update | Report | Log | Discord | Donate | Play(_) | Trim(_) | TrimSave | TrimBack | ForDiscord(_) | Delete(_) | DeleteCopy(_) | Select | SelectAll | SelectStop | DeleteSelected | Folder | Games | Cancel | Minimize | Maximize | Close | Save))) => {
+            (VK_SPACE | VK_RETURN, Some(item @ (Page(_) | Quality | Resolution | Storage | DiscordFormat | PcSound | Rate | Monitor | MicDevice | PcDevice | Stretch | Hevc | Mouse | Mic | MicFile | DesktopFolder | Startup | Auto | Status | Boost | SaveKey | RecordKey | OnOffKey | DiscordKey | MicKey | ShotKey | Browse | Recorders | Update | Report | Log | Discord | Donate | Play(_) | Trim(_) | TrimSave | TrimBack | ForDiscord(_) | Menu(_) | RenameOk(_) | RenameCancel(_) | DeleteOk(_) | DeleteCancel(_) | Select | SelectAll | SelectStop | DeleteSelected | Folder | Games | Cancel | Minimize | Maximize | Close | Save))) => {
                 return self.press(item);
             }
             (VK_RETURN, _) if self.trim.borrow().is_none() => return self.save(),
@@ -2783,6 +3188,62 @@ fn files_of(clip: &Path) -> Vec<PathBuf> {
 
 fn is_shot(path: &Path) -> bool {
     path.extension().is_some_and(|e| e.eq_ignore_ascii_case("png"))
+}
+
+/// Whether a clip or screenshot can have this name. The message says what is wrong.
+fn check_name(name: &str) -> std::result::Result<(), String> {
+    if name.is_empty() {
+        return Err("Type a name.".into());
+    }
+    if name.chars().any(|c| c.is_control() || r#"<>:"/\|?*"#.contains(c)) {
+        return Err(r#"A name can't have any of these: \ / : * ? " < > |"#.into());
+    }
+    if name.ends_with('.') {
+        return Err("A name can't end with a dot.".into());
+    }
+    const RESERVED: [&str; 22] = [
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+        "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ];
+    if RESERVED.iter().any(|r| r.eq_ignore_ascii_case(name.split('.').next().unwrap_or(name))) {
+        return Err("Windows can't use that name. Pick another.".into());
+    }
+    if name.contains(crate::small::MARK) {
+        return Err(format!("A name can't have \"{}\". Discord copies use it.", crate::small::MARK));
+    }
+    if name.rsplit_once(trim::MARK).is_some_and(|(before, rest)| !before.is_empty() && cut_again(rest)) {
+        return Err(format!("A name can't end with \"{}\". Crust uses it for cut clips.", trim::MARK));
+    }
+    Ok(())
+}
+
+/// Renames a clip and the files that belong to it. Puts the old names back when one file fails.
+fn rename_files(clip: &Path, name: &str) -> std::result::Result<(), String> {
+    let old = clip.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    let mut pairs = Vec::new();
+    for file in files_of(clip).into_iter().filter(|f| f.exists()) {
+        let stem = file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        let tail = stem.strip_prefix(&old).unwrap_or("");
+        let ext = file.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
+        let new = if ext.is_empty() { format!("{name}{tail}") } else { format!("{name}{tail}.{ext}") };
+        pairs.push((file.clone(), file.with_file_name(new)));
+    }
+    for (from, to) in &pairs {
+        if from != to && to.exists() {
+            return Err("A file with that name is already there.".into());
+        }
+    }
+    let mut done: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for (from, to) in pairs {
+        if std::fs::rename(&from, &to).is_err() {
+            for (new, old) in done.iter().rev() {
+                let _ = std::fs::rename(new, old);
+            }
+            return Err("Could not rename it. Close it in other apps and try again.".into());
+        }
+        done.push((to, from));
+    }
+    Ok(())
 }
 
 /// Deletes the files that are there, for good. Stops at the first that can't be deleted, so a clip that is open keeps
@@ -2958,6 +3419,38 @@ mod tests {
     }
 
     #[test]
+    fn a_new_name_is_checked_before_the_clip_is_renamed() {
+        for name in ["my best ace", "Ace 2", "clip (2)", "clip.trimmed", "my trimmed clip"] {
+            assert!(check_name(name).is_ok(), "{name}");
+        }
+        for name in ["", "a/b", "a:b", "a*b", "a?b", "a\"b", "a<b", "a>b", "a|b", "a\\b", "end.", "CON", "con.txt", "com1", "LPT9", "x Discord", "ace trimmed", "ace trimmed (2)"] {
+            assert!(check_name(name).is_err(), "{name}");
+        }
+    }
+
+    #[test]
+    fn renaming_a_clip_renames_its_other_files() {
+        let folder = std::env::temp_dir().join(format!("crust-rename-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let clip = folder.join("VALORANT 2027-01-01 10-00-00.mp4");
+        let files = files_of(&clip);
+        for file in &files {
+            std::fs::write(file, "x").unwrap();
+        }
+        rename_files(&clip, "my best ace").unwrap();
+        let gone = files.iter().all(|f| !f.exists());
+        assert!(gone, "old files are gone");
+        let new = ["my best ace.mp4", "my best ace Discord.mp4", "my best ace Game.m4a", "my best ace Microphone.m4a"].map(|n| folder.join(n));
+        assert!(new.iter().all(|f| f.exists()), "new files are there");
+        let shot = folder.join("VALORANT 2027-01-01 10-00-00.png");
+        std::fs::write(&shot, "x").unwrap();
+        rename_files(&shot, "my best ace").unwrap();
+        assert!(folder.join("my best ace.png").exists() && !shot.exists());
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
     fn deleting_a_screenshot_keeps_the_clip_with_its_name() {
         let shot = Path::new(r"C:\Clips\PUBG\PUBG 2027-01-01 10-00-00.png");
         assert_eq!(files_of(shot), [shot]);
@@ -2985,18 +3478,54 @@ mod tests {
     const NORMAL: Layout = Layout { width: WIDTH, height: HEIGHT, scroll: 0, footer: true, shots: false, cut: (0.0, 1.0) };
 
     #[test]
-    fn clip_names_split_into_game_and_time() {
-        let read = |name| name_and_time(name, (2027, 1, 1));
-        assert_eq!(read("My Game 2027-01-01 08-36-38"), Some(("My Game", "Today  08:36".into())));
-        assert_eq!(read("My Game 2026-12-31 08-36-38"), Some(("My Game", "Yesterday  08:36".into())));
-        assert_eq!(read("My Game 2026-12-28 08-36-38"), Some(("My Game", "Dec 28, 2026  08:36".into())));
-        assert_eq!(read("My Game 2026-12-28 08-36-38 trimmed"), Some(("My Game", "Trimmed  Dec 28".into())));
-        assert_eq!(read("My Game 2027-01-01 08-36-38 trimmed (2)"), Some(("My Game", "Trimmed  Today".into())));
-        for renamed in ["my best ace", "ace", "a 2026-00-10 08-36-38", "a 2026-13-10 08-36-38", "a b-c-d 1-2-3", ""] {
-            assert_eq!(read(renamed), None, "{renamed}");
+    fn clip_names_show_the_game_and_the_time_they_were_made() {
+        for (stem, name, trimmed) in [
+            ("My Game 2027-01-01 08-36-38", "My Game", false),
+            ("My Game 2026-12-28 08-36-38 trimmed", "My Game", true),
+            ("My Game 2027-01-01 08-36-38 trimmed (2)", "My Game", true),
+            ("my trimmed clip 2027-01-01 08-36-38", "my trimmed clip", false),
+            ("my trimmed clip 2027-01-01 08-36-38 trimmed", "my trimmed clip", true),
+            ("my best ace", "my best ace", false),
+            ("my best ace trimmed", "my best ace", true),
+            ("my best ace trimmed (2)", "my best ace", true),
+            ("Replay 2027-01-01 22-56-29asd", "Replay 2027-01-01 22-56-29asd", false),
+        ] {
+            assert_eq!(shown_name(stem), (name, trimmed), "{stem}");
         }
+        let today = (2027, 1, 1);
+        assert_eq!(made_at(Some((2027, 1, 1, 8, 36)), today, false), "Today  08:36");
+        assert_eq!(made_at(Some((2026, 12, 31, 8, 36)), today, false), "Yesterday  08:36");
+        assert_eq!(made_at(Some((2026, 12, 28, 8, 36)), today, false), "Dec 28, 2026  08:36");
+        assert_eq!(made_at(Some((2027, 1, 1, 8, 36)), today, true), "Trimmed  Today");
+        assert_eq!(made_at(None, today, false), "");
         assert_eq!(days((2028, 3, 1)) - days((2028, 2, 28)), 2);
         assert_eq!(days((2027, 3, 1)) - days((2027, 2, 28)), 1);
+        assert!(local_time(SystemTime::now()).is_some(), "the created time of a file is read");
+    }
+
+    #[test]
+    fn a_rename_box_can_be_edited() {
+        let mut rename = Rename::new(PathBuf::from("clip.mp4"), "Old name");
+        assert_eq!(rename.chosen(), Some((0, 8)), "all chosen at the start");
+        rename.insert('A');
+        assert_eq!((rename.text().as_str(), rename.caret, rename.chosen()), ("A", 1, None));
+        rename.insert('B');
+        rename.backspace();
+        assert_eq!(rename.text(), "A");
+        rename.go(0, false);
+        rename.delete();
+        assert_eq!(rename.text(), "");
+        for c in "ace two".chars() {
+            rename.insert(c);
+        }
+        rename.go(0, false);
+        rename.go(3, true);
+        assert_eq!(rename.chosen(), Some((0, 3)));
+        rename.insert('X');
+        assert_eq!((rename.text().as_str(), rename.caret), ("X two", 1));
+        rename.choose_all();
+        rename.backspace();
+        assert_eq!(rename.text(), "");
     }
 
     fn draft() -> Draft {
@@ -3244,7 +3773,12 @@ mod tests {
             let at = Layout { width, height, ..NORMAL };
             let mut items: Vec<_> = ITEMS.iter().map(|(i, p, _)| (*i, *p, at.area(*i))).collect();
             // The icons are on top of their own card, so the cards are checked apart.
-            items.extend((0..6).flat_map(|n| [Trim(n), ForDiscord(n), Delete(n), DeleteCopy(n)]).map(|i| (i, ALL + 1, at.area(i))));
+            items.extend((0..6).flat_map(|n| [Trim(n), ForDiscord(n), Menu(n)]).map(|i| (i, ALL + 1, at.area(i))));
+            items.extend((0..6).flat_map(|n| [RenameField(n), RenameOk(n), RenameCancel(n)]).map(|i| (i, ALL + 3, at.area(i))));
+            items.extend((0..6).flat_map(|n| [DeleteOk(n), DeleteCancel(n)]).map(|i| (i, ALL + 4, at.area(i))));
+            let [fl, ft, fr, fb] = at.area(RenameField(0));
+            let [pl, pt, pr, pb] = at.area(Rename(0));
+            assert!(fl <= pl && pl < pr && pr <= fr && ft <= pt && pt < pb && pb <= fb, "the pencil is in the name box");
             items.extend((0..6).map(|n| (Play(n), ALL + 2, at.area(Play(n)))));
             for (n, (a, page, [l, t, r, b])) in items.iter().enumerate() {
                 assert!(*l >= 0 && *t >= 0 && l < r && t < b && *r <= width && (*page > ALL || *b <= height), "{a:?}");
