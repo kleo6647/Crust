@@ -5,6 +5,7 @@ use crate::buffer::{Packet, SECOND};
 use crate::mp4::set_video_attributes;
 use crate::toast::Look;
 use crate::{encoder, game, mp4, nvidia, sound, toast, video};
+use std::io::{Read, Seek, SeekFrom};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -220,9 +221,32 @@ fn plays_hevc() -> bool {
     check().unwrap_or(false)
 }
 
-/// Looks for the name of the format. Chance can put it in the picture too, then the clip only gets a copy it didn't need.
+/// Looks at the name of the format. Only where it belongs: in the video itself the same letters come up by chance, in every
+/// second clip of 1.7 GB.
 fn is_hevc(clip: &Path) -> bool {
-    std::fs::read(clip).is_ok_and(|data| data.windows(4).any(|w| w == b"hvc1" || w == b"hev1"))
+    index(clip).is_ok_and(|data| data.windows(20).any(|w| w.starts_with(b"stsd") && (w.ends_with(b"hvc1") || w.ends_with(b"hev1"))))
+}
+
+/// The part of an MP4 file that tells what is in it. Skips the video, which can be gigabytes.
+fn index(clip: &Path) -> std::io::Result<Vec<u8>> {
+    let mut file = std::fs::File::open(clip)?;
+    loop {
+        let mut head = [0; 8];
+        file.read_exact(&mut head)?;
+        let (mut size, mut read) = (u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as u64, 8);
+        if size == 1 {
+            let mut long = [0; 8];
+            file.read_exact(&mut long)?;
+            (size, read) = (u64::from_be_bytes(long), 16);
+        }
+        let rest = size.checked_sub(read).and_then(|r| i64::try_from(r).ok()).ok_or(std::io::ErrorKind::InvalidData)?;
+        if head.ends_with(b"moov") {
+            let mut data = Vec::new();
+            file.take(rest as u64).read_to_end(&mut data)?;
+            return Ok(data);
+        }
+        file.seek(SeekFrom::Current(rest))?;
+    }
 }
 
 fn make(clip: &Path, copy: &Path, hevc: bool) -> std::result::Result<(), String> {
@@ -494,6 +518,37 @@ mod tests {
         // Never made bigger.
         let p = plan(LIMIT, 10 * SECOND, (640, 360), 30, How::H264).unwrap();
         assert_eq!((p.width, p.height, p.fps), (640, 360, 30));
+    }
+
+    #[test]
+    fn the_format_is_not_looked_for_in_the_video() {
+        let part = |name: &str, data: &[u8]| [&(data.len() as u32 + 8).to_be_bytes(), name.as_bytes(), data].concat();
+        let long = |data: &[u8]| [&[0, 0, 0, 1], b"mdat".as_slice(), &(data.len() as u64 + 16).to_be_bytes(), data].concat();
+        let format = |name: &str| part("moov", &part("stsd", &[&[0, 0, 0, 0, 0, 0, 0, 1], part(name, &[0; 8]).as_slice()].concat()));
+        let file = std::env::temp_dir().join(format!("crust-format-{}.mp4", std::process::id()));
+        let video = b"stsd............hvc1 hev1".as_slice();
+        for (data, hevc) in [
+            ([part("ftyp", b"isom"), part("mdat", video), format("avc1")].concat(), false),
+            ([part("ftyp", b"isom"), long(video), format("avc1")].concat(), false),
+            ([part("ftyp", b"isom"), long(video), format("hvc1")].concat(), true),
+            ([format("hev1"), part("mdat", b"")].concat(), true),
+            ([0, 0, 0, 0].repeat(9), false),
+            (vec![], false),
+        ] {
+            std::fs::write(&file, data).unwrap();
+            assert_eq!(is_hevc(&file), hevc);
+        }
+        std::fs::remove_file(&file).unwrap();
+    }
+
+    /// Needs clips: the folder in CRUST_CLIPS. To compare with what ffprobe says.
+    #[test]
+    #[ignore]
+    fn formats_of_real_clips() {
+        for (clip, size) in clips(Path::new(&std::env::var("CRUST_CLIPS").unwrap())) {
+            let start = std::time::Instant::now();
+            println!("{}|{}|{size}|{:?}", clip.display(), if is_hevc(&clip) { "hevc" } else { "h264" }, start.elapsed());
+        }
     }
 
     #[test]
