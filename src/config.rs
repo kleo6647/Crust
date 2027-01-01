@@ -1,3 +1,4 @@
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use windows::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VK_TO_CHAR, MapVirtualKeyW};
 
@@ -120,8 +121,22 @@ pub fn load(path: &Path, no_chip: bool) -> Result<Config, String> {
     parse(&text, folder_of(path)).map_err(|e| format!("{e}\n\nFix it in this file, or delete the file to go back to the defaults:\n{}", path.display()))
 }
 
+/// Writes a new file and puts it in the place of the old one. Written over it, the settings would be lost when the power
+/// goes out at that moment: an empty file means the defaults.
 pub fn save(path: &Path, config: &Config) -> Result<(), String> {
-    std::fs::write(path, to_text(config, folder_of(path))).map_err(|e| format!("Cannot write {}: {e}", path.display()))
+    let new = path.with_extension("new");
+    let write = || {
+        let mut file = std::fs::File::create(&new)?;
+        file.write_all(to_text(config, folder_of(path)).as_bytes())?;
+        // On the drive before it gets its real name.
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&new, path)
+    };
+    write().map_err(|e| {
+        let _ = std::fs::remove_file(&new);
+        format!("Cannot write {}: {e}", path.display())
+    })
 }
 
 fn folder_of(path: &Path) -> &Path {
@@ -403,6 +418,31 @@ mod tests {
         assert_eq!(own, folder.join("crust-config.txt"));
         load(&own, false).unwrap();
         assert_eq!(std::fs::read_to_string(&normal).unwrap(), "customProcName=false\r\n");
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn settings_are_never_half_written() {
+        use std::io::Read;
+        let folder = std::env::temp_dir().join(format!("crust-save-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("config.txt");
+        let mut c = defaults(&folder);
+        save(&path, &c).unwrap();
+        let before = std::fs::read_to_string(&path).unwrap();
+        let mut old = std::fs::File::open(&path).unwrap();
+        c.replay_seconds = 90;
+        save(&path, &c).unwrap();
+        // The old file was replaced, not emptied and written again.
+        let mut text = String::new();
+        old.read_to_string(&mut text).unwrap();
+        assert_eq!(text, before);
+        assert_eq!(load(&path, false), Ok(c.clone()));
+        // When the new one can't be written, the old one stays.
+        std::fs::create_dir(path.with_extension("new")).unwrap();
+        assert!(save(&path, &defaults(&folder)).is_err());
+        assert_eq!(load(&path, false), Ok(c));
+        drop(old);
         let _ = std::fs::remove_dir_all(&folder);
     }
 
