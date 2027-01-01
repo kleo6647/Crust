@@ -1,4 +1,4 @@
-//! The menu of the tray icon and the lists in the settings, on the same glass as the settings.
+//! The menu of the tray icon and the lists in the settings, on the same glass as the settings, or just as dark without it.
 
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -28,12 +28,9 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_LEFT: u32 = WM_APP;
 
 /// Shows it at the mouse, or under a box on the screen and at least as wide, until the user picks something, and returns that, or 0.
-/// None when Windows can't make glass. The normal menu of Windows does the job then.
+/// None when it can't be drawn. The normal menu of Windows does the job then.
 pub fn show(entries: &[Entry], under: Option<RECT>) -> Option<usize> {
-    unsafe { run(entries, under) }.unwrap_or_else(|e| {
-        crate::log(&format!("Menu: {}", e.message()));
-        None
-    })
+    unsafe { run(entries, under) }.map_err(|e| crate::log(&format!("Menu: {}", e.message()))).ok()
 }
 
 unsafe extern "system" fn on_message(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -45,13 +42,13 @@ unsafe extern "system" fn on_message(window: HWND, message: u32, wparam: WPARAM,
     }
 }
 
-unsafe fn run(entries: &[Entry], under: Option<RECT>) -> Result<Option<usize>> {
+unsafe fn run(entries: &[Entry], under: Option<RECT>) -> Result<usize> {
     unsafe {
         let class = w!("CrustMenu");
         // Clicked again: the open one goes away.
         if let Ok(open) = FindWindowW(class, PCWSTR::null()) {
             let _ = PostMessageW(Some(open), WM_LEFT, WPARAM(0), LPARAM(0));
-            return Ok(Some(0));
+            return Ok(0);
         }
         let instance: HINSTANCE = GetModuleHandleW(None)?.into();
         RegisterClassW(&WNDCLASSW {
@@ -62,26 +59,24 @@ unsafe fn run(entries: &[Entry], under: Option<RECT>) -> Result<Option<usize>> {
             ..Default::default()
         });
         let window = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, class, w!("Crust menu"), WS_POPUP, 0, 0, 0, 0, None, None, Some(instance), None)?;
-        let mut result = Ok(None);
-        if crate::glass::enable(window) {
-            let mut gdi_plus = 0;
-            let input = GdiplusStartupInput { GdiplusVersion: 1, ..Default::default() };
-            GdiplusStartup(&mut gdi_plus, &input, std::ptr::null_mut());
-            let mut at = POINT::default();
-            match under {
-                Some(b) => at = POINT { x: b.right - 1, y: b.bottom - 1 },
-                None => {
-                    let _ = GetCursorPos(&mut at);
-                }
+        let glass = crate::glass::enable(window);
+        let mut gdi_plus = 0;
+        let input = GdiplusStartupInput { GdiplusVersion: 1, ..Default::default() };
+        GdiplusStartup(&mut gdi_plus, &input, std::ptr::null_mut());
+        let mut at = POINT::default();
+        match under {
+            Some(b) => at = POINT { x: b.right - 1, y: b.bottom - 1 },
+            None => {
+                let _ = GetCursorPos(&mut at);
             }
-            let dpi = crate::screens::dpi(MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST));
-            let font = CreateFontW(
-                -14 * dpi / 96, 0, 0, 0, FW_NORMAL.0 as i32, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, w!("Segoe UI"),
-            );
-            result = Menu { window, entries, under, dpi, font, width: 0 }.talk().map(Some);
-            let _ = DeleteObject(font.into());
-            GdiplusShutdown(gdi_plus);
         }
+        let dpi = crate::screens::dpi(MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST));
+        let font = CreateFontW(
+            -14 * dpi / 96, 0, 0, 0, FW_NORMAL.0 as i32, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, w!("Segoe UI"),
+        );
+        let result = Menu { window, entries, under, dpi, font, width: 0, glass }.talk();
+        let _ = DeleteObject(font.into());
+        GdiplusShutdown(gdi_plus);
         let _ = DestroyWindow(window);
         result
     }
@@ -94,6 +89,8 @@ struct Menu<'a> {
     dpi: i32,
     font: HFONT,
     width: i32,
+    /// Windows 10 can't, and it can be turned off.
+    glass: bool,
 }
 
 impl Menu<'_> {
@@ -220,6 +217,13 @@ impl Menu<'_> {
                     crate::popup::fill(graphics, area, self.px(6) as f32, (0xFF2C2C33, 0xFF2C2C33), true);
                 }
             }
+            if !self.glass {
+                // A line around it, or it would not stand out from the settings.
+                let (line, wide, high) = (self.px(1).max(1), self.width, height);
+                for area in [[0, 0, wide, line], [0, high - line, wide, line], [0, 0, line, high], [wide - line, 0, line, high]] {
+                    crate::popup::fill(graphics, area.map(|n| n as f32), 0.4, (0xFF3A3A42, 0xFF3A3A42), true);
+                }
+            }
             GdipDeleteGraphics(graphics);
             GdipDisposeImage(image as _);
 
@@ -233,7 +237,9 @@ impl Menu<'_> {
                 }
             }
             let _ = GdiFlush();
-            crate::glass::soften(std::slice::from_raw_parts_mut(pixels as *mut u32, (self.width * height) as usize), self.width as usize, &RECT { right: self.width, bottom: height, ..Default::default() }, |_| |_| false);
+            if self.glass {
+                crate::glass::soften(std::slice::from_raw_parts_mut(pixels as *mut u32, (self.width * height) as usize), self.width as usize, &RECT { right: self.width, bottom: height, ..Default::default() }, |_| |_| false);
+            }
             let screen = GetDC(Some(self.window));
             let _ = BitBlt(screen, 0, 0, self.width, height, Some(dc), 0, 0, SRCCOPY);
             ReleaseDC(Some(self.window), screen);

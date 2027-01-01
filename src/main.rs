@@ -441,7 +441,7 @@ fn menu_command(window: HWND) -> usize {
     menu::show(&entries, None).unwrap_or_else(|| windows_menu(window, &entries))
 }
 
-/// For Windows 10, and when the user turned transparency off.
+/// For when the own one can't be drawn.
 pub fn windows_menu(window: HWND, entries: &[menu::Entry]) -> usize {
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return 0 };
