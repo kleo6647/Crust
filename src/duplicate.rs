@@ -30,10 +30,12 @@ float4 pixel(Corner c) : SV_Target {
 pub struct Duplicate {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
-    output: IDXGIOutput1,
+    monitor: HMONITOR,
     /// None while Windows doesn't allow it, such as when it asks for a password.
     source: Option<IDXGIOutputDuplication>,
     tries: u32,
+    /// Why Windows didn't give the screen back the last time.
+    refused: Option<Error>,
     pub width: u32,
     pub height: u32,
     /// The screen with the mouse on it.
@@ -57,16 +59,7 @@ impl Duplicate {
     /// Fails when the screen is on another graphics card or turned to its side. The newer way can do both.
     pub fn new(device: &ID3D11Device, context: &ID3D11DeviceContext, monitor: HMONITOR, with_mouse: bool) -> Result<Self> {
         unsafe {
-            let card = device.cast::<IDXGIDevice>()?.GetAdapter()?;
-            let mut n = 0;
-            let output = loop {
-                let output = card.EnumOutputs(n)?;
-                if output.GetDesc()?.Monitor == monitor {
-                    break output.cast::<IDXGIOutput1>()?;
-                }
-                n += 1;
-            };
-            let source = output.DuplicateOutput(device)?;
+            let source = open(device, monitor)?;
             let desc = source.GetDesc();
             if desc.Rotation != DXGI_MODE_ROTATION_IDENTITY && desc.Rotation != DXGI_MODE_ROTATION_UNSPECIFIED {
                 return Err(E_NOTIMPL.into());
@@ -78,9 +71,10 @@ impl Duplicate {
             Ok(Duplicate {
                 device: device.clone(),
                 context: context.clone(),
-                output,
+                monitor,
                 source: Some(source),
                 tries: 0,
+                refused: None,
                 width,
                 height,
                 picture,
@@ -97,14 +91,17 @@ impl Duplicate {
             let Some(source) = self.source.clone() else {
                 // About four times a second.
                 self.tries += 1;
-                if self.tries % 15 == 0
-                    && let Ok(source) = self.output.DuplicateOutput(&self.device)
-                {
-                    let desc = source.GetDesc();
-                    if (desc.ModeDesc.Width, desc.ModeDesc.Height) != (self.width, self.height) {
-                        return Ok(Next::Changed);
+                if self.tries % 15 == 0 {
+                    match open(&self.device, self.monitor) {
+                        Ok(source) => {
+                            let desc = source.GetDesc();
+                            if (desc.ModeDesc.Width, desc.ModeDesc.Height) != (self.width, self.height) {
+                                return Ok(Next::Changed);
+                            }
+                            (self.source, self.refused) = (Some(source), None);
+                        }
+                        Err(e) => self.refused = Some(e),
                     }
-                    self.source = Some(source);
                 }
                 return Ok(Next::Same);
             };
@@ -124,6 +121,20 @@ impl Duplicate {
             // Right away: Windows collects the next one only after this, and asked too late every second one is missing.
             let _ = source.ReleaseFrame();
             result
+        }
+    }
+
+    /// Lets go of the screen and asks for it again with the next picture.
+    pub fn renew(&mut self) {
+        (self.source, self.tries) = (None, 14);
+    }
+
+    /// For the log, when no new pictures come.
+    pub fn trouble(&self) -> String {
+        match (&self.refused, &self.source) {
+            (Some(e), None) => format!("{} ({:#010x})", e.message(), e.code().0),
+            (None, None) => "the screen was lost".into(),
+            _ => "no new pictures".into(),
         }
     }
 
@@ -149,6 +160,21 @@ impl Duplicate {
                 _ if info.LastMouseUpdateTime != 0 => Next::Mouse,
                 _ => Next::Same,
             })
+        }
+    }
+}
+
+/// Looks the monitor up every time: after a game changed the screen, the old entry may not work anymore.
+fn open(device: &ID3D11Device, monitor: HMONITOR) -> Result<IDXGIOutputDuplication> {
+    unsafe {
+        let card = device.cast::<IDXGIDevice>()?.GetAdapter()?;
+        let mut n = 0;
+        loop {
+            let output = card.EnumOutputs(n)?;
+            if output.GetDesc()?.Monitor == monitor {
+                return output.cast::<IDXGIOutput1>()?.DuplicateOutput(device);
+            }
+            n += 1;
         }
     }
 }
