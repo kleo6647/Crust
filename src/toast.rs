@@ -17,7 +17,6 @@ use windows::Win32::Graphics::GdiPlus::{
     LineJoinRound, PointF, RectF, SmoothingModeAntiAlias, TextRenderingHintAntiAlias, UnitPixel,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, Result, w};
 
@@ -52,9 +51,10 @@ pub enum Look {
 
 /// Shows it on its own thread. What comes after a `|` in the text is dimmed.
 /// A click on it shows the file `click` in its folder.
-pub fn show(text: &'static str, look: Look, click: Option<PathBuf>) -> JoinHandle<()> {
+pub fn show(text: impl Into<String>, look: Look, click: Option<PathBuf>) -> JoinHandle<()> {
+    let text = text.into();
     std::thread::spawn(move || {
-        if let Err(e) = unsafe { run(text, look, click) } {
+        if let Err(e) = unsafe { run(&text, look, click) } {
             crate::log(&format!("Notification: {}", e.message()));
         }
     })
@@ -119,7 +119,7 @@ struct Picture {
 impl Picture {
     unsafe fn new(dc: HDC, text: &str, look: Look) -> Result<Self> {
         unsafe {
-            let scale = GetDpiForSystem() as f32 / 96.0;
+            let scale = crate::screens::dpi(crate::screens::main()) as f32 / 96.0;
             let (title, detail) = text.split_once('|').unwrap_or((text, ""));
             let mut graphics = std::ptr::null_mut();
             GdipCreateFromHDC(dc, &mut graphics);

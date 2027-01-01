@@ -2,7 +2,11 @@
 
 use windows::Win32::Devices::Display::*;
 use windows::Win32::Foundation::{ERROR_SUCCESS, POINT};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput, IDXGIOutput6};
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::UI::HiDpi::*;
+use windows::core::Interface;
 
 pub struct Screen {
     /// The model and the port, which stay the same when the PC restarts or another monitor is plugged in.
@@ -84,6 +88,49 @@ pub fn find(wanted: &str) -> (HMONITOR, i32) {
         ReleaseDC(None, dc);
         (main(), hz)
     }
+}
+
+/// The graphics card a monitor is connected to, how many cards come before it, and the connection.
+pub fn card(monitor: HMONITOR) -> Option<(u32, IDXGIAdapter1, IDXGIOutput)> {
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        let cards = (0..).map_while(|n| Some((n, factory.EnumAdapters1(n).ok()?)));
+        cards.into_iter().find_map(|(n, card)| {
+            let mut outputs = (0..).map_while(|m| card.EnumOutputs(m).ok());
+            let output = outputs.find(|o| o.GetDesc().is_ok_and(|d| d.Monitor == monitor))?;
+            Some((n, card, output))
+        })
+    }
+}
+
+/// Whether a monitor shows HDR now. Clips don't have it.
+pub fn is_hdr(wanted: &str) -> bool {
+    let output = card(find(wanted).0).and_then(|c| c.2.cast::<IDXGIOutput6>().ok());
+    output.and_then(|o| unsafe { o.GetDesc1() }.ok()).is_some_and(|d| d.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
+}
+
+/// Makes the windows sharp on every monitor. Windows 10 before version 1703 only knows one scale for all of them.
+pub fn be_sharp() {
+    unsafe {
+        if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).is_err() {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
+        }
+    }
+}
+
+/// The scale of a monitor, where 96 is 100%.
+pub fn dpi(monitor: HMONITOR) -> i32 {
+    let (mut x, mut y) = (96, 96);
+    let _ = unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y) };
+    x as i32
+}
+
+/// How many pixels a monitor has.
+pub fn size(wanted: &str) -> (u32, u32) {
+    let mut about = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    let _ = unsafe { GetMonitorInfoW(find(wanted).0, &mut about) };
+    let r = about.rcMonitor;
+    ((r.right - r.left) as u32, (r.bottom - r.top) as u32)
 }
 
 #[cfg(test)]

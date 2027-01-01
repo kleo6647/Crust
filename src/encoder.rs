@@ -2,9 +2,12 @@
 
 use crate::buffer::{Packet, SECOND};
 use crate::mp4::set_video_attributes;
+use crate::nvidia::Live;
 use crate::video::Converter;
 use std::mem::ManuallyDrop;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+use windows::Win32::Foundation::E_FAIL;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Media::MediaFoundation::*;
@@ -38,6 +41,12 @@ pub fn available(chip: bool, hevc: bool) -> Result<Vec<IMFActivate>> {
     }
 }
 
+fn name(encoder: &IMFActivate) -> String {
+    let mut text = [0u16; 128];
+    let _ = unsafe { encoder.GetString(&MFT_FRIENDLY_NAME_Attribute, &mut text, None) };
+    String::from_utf16_lossy(text.split(|c| *c == 0).next().unwrap())
+}
+
 #[derive(Clone, Copy)]
 pub struct Settings {
     pub width: u32,
@@ -49,15 +58,32 @@ pub struct Settings {
     pub hevc: bool,
 }
 
+/// Recording, on whatever this PC has.
 pub struct Encoder {
-    activate: IMFActivate,
-    transform: IMFTransform,
-    kind: Kind,
-    frame_time: i64,
+    way: Way,
     /// What this encoder really makes.
     pub hevc: bool,
     pub bitrate: u32,
 }
+
+enum Way {
+    /// NVIDIA's driver without Windows in between, which takes a third less CPU.
+    Direct(Live),
+    Windows(Windows),
+}
+
+/// Off after a problem, in case it was the reason.
+pub static DIRECT: AtomicBool = AtomicBool::new(true);
+
+struct Windows {
+    activate: IMFActivate,
+    transform: IMFTransform,
+    kind: Kind,
+    frame_time: i64,
+}
+
+/// Off after a problem, in case it was the reason: not every driver may take the same picture twice.
+pub static REUSE: AtomicBool = AtomicBool::new(true);
 
 /// Where a sample keeps the one whose texture it uses.
 const KEPT: GUID = GUID::from_u128(0x3d1f6a52_8c0e_4b7e_9a41_6e2b5c70d918);
@@ -96,18 +122,29 @@ impl Encoder {
             if hevc && !settings.hevc {
                 continue;
             }
+            let bitrate = if hevc { settings.bitrate / 3 * 2 } else { settings.bitrate };
+            if chip && DIRECT.load(Ordering::Relaxed) && std::env::var_os("CRUST_USE_CPU").is_none() {
+                match Live::new(device, [settings.width, settings.height], settings.fps, bitrate, hevc) {
+                    Ok(live) => return Ok(Encoder { way: Way::Direct(live), hevc, bitrate }),
+                    // Other errors only mean that there is no NVIDIA card.
+                    Err(e) if e.code() == E_FAIL => crate::log(&format!("{} Using Windows' way.", e.message())),
+                    Err(_) => {}
+                }
+            }
             for activate in available(chip, hevc)? {
-                match Self::open(&activate, chip, device, Settings { hevc, ..settings }) {
-                    Ok(e) => {
+                match Windows::open(&activate, chip, device, Settings { hevc, bitrate, ..settings }) {
+                    Ok(w) => {
                         if settings.hevc && !hevc {
                             crate::log("No HEVC encoder chip available. Using H.264.");
                         }
                         if !chip {
                             crate::log("No video encoder chip available. Encoding on the CPU.");
                         }
-                        return Ok(e);
+                        return Ok(Encoder { way: Way::Windows(w), hevc, bitrate });
                     }
                     Err(e) => {
+                        // Tells what to fix when someone's chip isn't used.
+                        crate::log(&format!("{}: {} ({:#010x})", name(&activate), e.message(), e.code().0));
                         let _ = unsafe { activate.ShutdownObject() };
                         error = e;
                     }
@@ -117,9 +154,32 @@ impl Encoder {
         Err(error)
     }
 
+    /// Whether a chip does the work, and not the CPU.
+    pub fn is_chip(&self) -> bool {
+        !matches!(self.way, Way::Windows(Windows { kind: Kind::Cpu(_), .. }))
+    }
+
+    /// Hands over every finished frame, without waiting for more.
+    pub fn poll(&mut self, out: impl FnMut(Packet)) -> Result<()> {
+        match &mut self.way {
+            Way::Direct(d) => d.poll(out),
+            Way::Windows(w) => w.poll(out),
+        }
+    }
+
+    /// False when the encoder was too busy and the frame was dropped.
+    /// Without a new picture the last one is used again, which leaves the graphics card to a slow game.
+    pub fn encode(&mut self, converter: &Converter, new: bool, pts: i64) -> Result<bool> {
+        match &mut self.way {
+            Way::Direct(d) => d.encode(pts, new.then_some(|t: &ID3D11Texture2D| converter.convert(t, 0))),
+            Way::Windows(w) => w.encode(converter, new, pts),
+        }
+    }
+}
+
+impl Windows {
     fn open(activate: &IMFActivate, chip: bool, device: &ID3D11Device, settings: Settings) -> Result<Self> {
-        let Settings { width, height, fps, hevc, .. } = settings;
-        let bitrate = if hevc { settings.bitrate / 3 * 2 } else { settings.bitrate };
+        let Settings { width, height, fps, hevc, bitrate } = settings;
         unsafe {
             let transform: IMFTransform = activate.ActivateObject()?;
             let (mut token, mut manager) = (0, None);
@@ -133,13 +193,11 @@ impl Encoder {
 
             // Brands support different settings, so an unsupported one is skipped.
             let codec: ICodecAPI = transform.cast()?;
-            let set = |key: &GUID, value: VARIANT| {
-                let _ = codec.SetValue(key, &value);
-            };
-            set(
-                &CODECAPI_AVEncCommonRateControlMode,
-                (eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32).into(),
-            );
+            let set = |key: &GUID, value: VARIANT| codec.SetValue(key, &value).is_ok();
+            // The second for chips that don't know the first.
+            let _ = [eAVEncCommonRateControlMode_PeakConstrainedVBR, eAVEncCommonRateControlMode_UnconstrainedVBR]
+                .iter()
+                .any(|mode| set(&CODECAPI_AVEncCommonRateControlMode, (mode.0 as u32).into()));
             set(&CODECAPI_AVEncCommonMeanBitRate, bitrate.into());
             // With a higher limit, a match uses it all the time after a calm menu.
             set(&CODECAPI_AVEncCommonMaxBitRate, bitrate.into());
@@ -157,9 +215,17 @@ impl Encoder {
             set_video_attributes(&output, width, height, fps)?;
             output.SetGUID(&MF_MT_SUBTYPE, if hevc { &MFVideoFormat_HEVC } else { &MFVideoFormat_H264 })?;
             output.SetUINT32(&MF_MT_AVG_BITRATE, bitrate)?;
-            let profile = if hevc { eAVEncH265VProfile_Main_420_8.0 } else { eAVEncH264VProfile_High.0 };
-            output.SetUINT32(&MF_MT_MPEG2_PROFILE, profile as u32)?;
-            transform.SetOutputType(0, &output, 0)?;
+            // Main looks a little worse, but some chips refuse High.
+            let profiles = if hevc { vec![eAVEncH265VProfile_Main_420_8.0] } else { vec![eAVEncH264VProfile_High.0, eAVEncH264VProfile_Main.0] };
+            let mut accepted = Ok(());
+            for profile in profiles {
+                output.SetUINT32(&MF_MT_MPEG2_PROFILE, profile as u32)?;
+                accepted = transform.SetOutputType(0, &output, 0);
+                if accepted.is_ok() {
+                    break;
+                }
+            }
+            accepted?;
             let nv12 = MFCreateMediaType()?;
             set_video_attributes(&nv12, width, height, fps)?;
             nv12.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
@@ -185,18 +251,12 @@ impl Encoder {
 
             transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
             transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
-            Ok(Encoder { activate: activate.clone(), transform, kind, frame_time: SECOND / fps as i64, hevc, bitrate })
+            Ok(Windows { activate: activate.clone(), transform, kind, frame_time: SECOND / fps as i64 })
         }
     }
 
-    /// Whether a chip does the work, and not the CPU.
-    pub fn is_chip(&self) -> bool {
-        matches!(self.kind, Kind::Chip { .. })
-    }
-
-    /// Hands over every finished frame, without waiting for more.
     #[allow(non_upper_case_globals)] // Windows' own names
-    pub fn poll(&mut self, mut out: impl FnMut(Packet)) -> Result<()> {
+    fn poll(&mut self, mut out: impl FnMut(Packet)) -> Result<()> {
         let (events, wanted) = match &mut self.kind {
             Kind::Chip { events, wanted, .. } => (events, wanted),
             Kind::Cpu(cpu) => {
@@ -225,9 +285,7 @@ impl Encoder {
         }
     }
 
-    /// False when the encoder was too busy and the frame was dropped.
-    /// Without a new picture the last one is used again, which leaves the graphics card to a slow game.
-    pub fn encode(&mut self, converter: &Converter, new: bool, pts: i64) -> Result<bool> {
+    fn encode(&mut self, converter: &Converter, new: bool, pts: i64) -> Result<bool> {
         let (textures, wanted, last) = match &mut self.kind {
             Kind::Chip { textures, wanted, last, .. } => (textures, wanted, last),
             Kind::Cpu(cpu) => return cpu.encode(&self.transform, converter, new, pts, self.frame_time).map(|_| true),
@@ -237,7 +295,7 @@ impl Encoder {
             return Ok(false);
         }
         unsafe {
-            let sample = if let (false, Some(last)) = (new, &*last) {
+            let sample = if let (false, Some(last)) = (new || !REUSE.load(Ordering::Relaxed), &*last) {
                 let again = MFCreateSample()?;
                 again.AddBuffer(&last.GetBufferByIndex(0)?)?;
                 // Its texture is free for another picture only when the encoder is done with this one too.
@@ -378,7 +436,7 @@ fn take_output(transform: &IMFTransform, size: Option<u32>) -> Result<Option<Pac
     }
 }
 
-impl Encoder {
+impl Windows {
     /// Lets a chip finish the frames it is working on. It does that on its own threads, and closing it
     /// under them crashes the app.
     #[allow(non_upper_case_globals)] // Windows' own names
@@ -405,7 +463,7 @@ impl Encoder {
     }
 }
 
-impl Drop for Encoder {
+impl Drop for Windows {
     fn drop(&mut self) {
         unsafe {
             let _ = self.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);

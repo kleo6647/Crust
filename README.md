@@ -13,7 +13,8 @@
 <br>
 <table align="center">
   <tr><th>Version</th><th>Date</th><th>Download</th></tr>
-  <tr><td>1.0.4 (newest)</td><td>Jan 1, 2027</td><td><a href="https://github.com/kleo6647/Crust/releases/download/v1.0.4/Crust.exe">Crust.exe</a></td></tr>
+  <tr><td>1.0.5 (newest)</td><td>Jan 1, 2027</td><td><a href="https://github.com/kleo6647/Crust/releases/download/v1.0.5/Crust.exe">Crust.exe</a></td></tr>
+  <tr><td>1.0.4</td><td>Jan 1, 2027</td><td><a href="https://github.com/kleo6647/Crust/releases/download/v1.0.4/Crust.exe">Crust.exe</a></td></tr>
   <tr><td>1.0.3</td><td>Dec 30, 2026</td><td><a href="https://github.com/kleo6647/Crust/releases/download/v1.0.3/Crust.exe">Crust.exe</a></td></tr>
   <tr><td>1.0.2</td><td>Dec 28, 2026</td><td><a href="https://github.com/kleo6647/Crust/releases/download/v1.0.2/Crust.exe">Crust.exe</a></td></tr>
   <tr><td>1.0.1</td><td>Dec 28, 2026</td><td><a href="https://github.com/kleo6647/Crust/releases/download/v1.0.1/Crust.exe">Crust.exe</a></td></tr>
@@ -38,12 +39,15 @@ Crust started out as **ClipRust**: *Clip* for the clips, *Rust* for the language
     <td width="50%" align="center"><b>Clips</b><br><br><img src="docs/settings-clips.png" alt="The Clips page of the settings"></td>
   </tr>
   <tr>
-    <td width="50%" align="center"><b>Sound</b><br><br><img src="docs/settings-sound.png" alt="The Sound page of the settings"></td>
+    <td width="50%" align="center"><b>Audio</b><br><br><img src="docs/settings-sound.png" alt="The Audio page of the settings"></td>
     <td width="50%" align="center"><b>Hotkeys</b><br><br><img src="docs/settings-hotkeys.png" alt="The Hotkeys page of the settings"></td>
   </tr>
   <tr>
-    <td width="50%" align="center"><b>App</b><br><br><img src="docs/app-page.png" alt="The App page of the settings"></td>
+    <td width="50%" align="center"><b>Settings</b><br><br><img src="docs/app-page.png" alt="The Settings page"></td>
     <td width="50%" align="center"><b>Help</b><br><br><img src="docs/settings-help.png" alt="The Help page of the settings"></td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center"><b>Trim</b><br><br><img src="docs/trim.png" width="50%" alt="Trimming a clip"></td>
   </tr>
 </table>
 
@@ -59,7 +63,7 @@ Windows may say "Windows protected your PC", because Crust is new and not signed
 
 Prefer a zip, or an older version? They are all on the [releases page](../../releases).
 
-**Updating:** Crust asks GitHub if there is a new version when it starts and once a day, never during a game. When there is one, a small window shows what is new. Click *Update now*, or open the settings, go to *App* and click *Check for updates*. Nothing is downloaded before you click *Update*. Version 1.0.0 does not have that yet, so replace its `Crust.exe` with the new one. Your settings and clips stay.
+**Updating:** Crust asks GitHub if there is a new version when it starts and once a day, never during a game. When there is one, a small window shows what is new. Click *Update now*, or open the settings, go to *Settings* and click *Check for updates* (the page is called *App* in 1.0.4 and older). Nothing is downloaded before you click *Update*. Version 1.0.0 does not have that yet, so replace its `Crust.exe` with the new one. Your settings and clips stay.
 
 To remove Crust, turn off *Start with Windows* in the settings, quit it and delete the folder.
 
@@ -67,14 +71,16 @@ To remove Crust, turn off *Start with Windows* in the settings, quit it and dele
 
 - **Instant replay** of the last 5 seconds to 20 minutes, kept in RAM or on your drive
 - **Recording** for as long as you like
-- **Up to 4K and 144 FPS**, if your graphics card can keep up
+- **Screenshots** with one key
+- **Up to 4K, and up to 240 FPS**, if your graphics card can keep up
 - **Pick the monitor** to record, if you have more than one
-- **Game sound**, the microphone you pick, both, or only the microphone
+- **Game sound** from the output you pick, the microphone you pick, both, or only the microphone
 - **Game only**: leaves voice chat apps and music out of the clip while a game is running
+- **Trim** a clip on the Clips page. It saves a new clip in seconds and keeps the quality, because the video is not converted again
 - **Separate sound files** of the game and your microphone for editing, if you want them
 - **Copy for Discord**: one key makes a copy of the last clip that is under 20 MB. Paste it into a chat with Ctrl+V.
 - **Sorted by game**, each in its own folder, and one for desktop clips if you want it
-- **All your clips in one place**: watch, copy or delete them right in the app
+- **All your clips in one place**: watch, trim, copy or delete them right in the app. Deleted clips are gone for good, they do not go to the Recycle Bin.
 - **Optimize**: one button that quits Medal, OBS and Overwolf (Outplayed) when they run next to Crust
 - **On and off with one key**, or by itself when a game opens and closes
 - **Starts with Windows** if you want it, already turned on or waiting
@@ -92,6 +98,7 @@ To remove Crust, turn off *Start with Windows* in the settings, quit it and dele
 | Ctrl+F9 | Start or stop recording |
 | Ctrl+F8 | Turn Crust on or off |
 | Ctrl+F7 | Copy the last clip for Discord |
+| Ctrl+F11 | Take a screenshot |
 | Ctrl+F6 | Turn the microphone on or off, when it is recorded |
 
 Right-click the icon near the clock for the menu.
@@ -106,7 +113,7 @@ Measured in VALORANT on one PC (Ryzen 7 5800X, RTX 2060 Super, 1440p 60 FPS vide
 | CPU | 0.14% |
 | FPS lost | 2.6% facing a wall, 8.8% in a busier view |
 
-The CPU and FPS numbers are from a slightly older version. Your PC and game will give different ones.
+The CPU and FPS numbers are from an older version. Your PC and game will give different ones.
 
 ### Compared with other recorders
 
@@ -126,10 +133,11 @@ The CPU and FPS numbers are from a slightly older version. Your PC and game will
 ## Good to know
 
 - Needs 64-bit Windows 10 (version 2004 or newer) or 11. So far it has only been tested on Windows 11.
-- It uses the video encoder of your graphics card through Windows, so NVIDIA, AMD and Intel should all work. Only NVIDIA has been tested.
+- It uses the video encoder of your graphics card, so NVIDIA, AMD and Intel should all work. Only NVIDIA has been tested. There Crust asks the driver directly, which takes less work, and on other cards it goes through Windows.
+- In some fullscreen games, such as older ones with OpenGL, the mouse can be missing for about 2 seconds after the game starts.
 - The sharpest Discord copy (1080p 60 FPS) needs an NVIDIA card with B-frames for HEVC. Others get 1080p 30 FPS or 720p.
 - Clips longer than about 6 minutes do not fit into a Discord copy.
-- Discord copies are deleted after a day. The clips themselves are never deleted.
+- Discord copies are deleted after a day. The clips themselves stay until you delete them.
 
 Found a problem? Open the settings, go to *Help* and click *Open GitHub*. It opens a new issue here with your Windows version and graphics card filled in, and shows the `log.txt` to add. It can contain folder names, so have a look at it first. Nothing is sent by itself.
 

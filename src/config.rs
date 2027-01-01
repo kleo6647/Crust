@@ -38,6 +38,8 @@ pub struct Config {
     pub mic_volume: u32,
     /// The id Windows gives the microphone. Empty is the one chosen in Windows.
     pub mic_device: String,
+    /// The id of the speakers or headset whose sound is recorded, or empty for the one chosen in Windows.
+    pub output_device: String,
     /// Also saves the game and the microphone as sound files of their own, for editing.
     pub mic_file: bool,
     /// Of the sounds Crust itself makes.
@@ -48,6 +50,8 @@ pub struct Config {
     pub discord_key: Hotkey,
     /// Only taken while the microphone is recorded.
     pub mic_key: Hotkey,
+    /// Takes a screenshot.
+    pub shot_key: Hotkey,
     /// Starts without the settings window.
     pub autostart: bool,
     /// Whether it is turned on then.
@@ -143,6 +147,7 @@ fn defaults(base: &Path) -> Config {
         mic_muted: false,
         mic_volume: 100,
         mic_device: String::new(),
+        output_device: String::new(),
         mic_file: false,
         own_volume: 100,
         save_key: hotkey_from(2, 0x79).unwrap(),
@@ -150,12 +155,13 @@ fn defaults(base: &Path) -> Config {
         on_off_key: hotkey_from(2, 0x77).unwrap(),
         discord_key: hotkey_from(2, 0x76).unwrap(),
         mic_key: hotkey_from(2, 0x75).unwrap(),
+        shot_key: hotkey_from(2, 0x7A).unwrap(),
         autostart: false,
         autostart_on: false,
         auto_on_off: false,
         output: base.join("Recordings"),
         desktop_folder: false,
-        window_size: (620, 608),
+        window_size: (620, 684),
     }
 }
 
@@ -169,8 +175,8 @@ fn to_text(c: &Config, base: &Path) -> String {
     };
     format!(
         "# Written by the settings window. Right-click the Crust icon near the clock, then Settings.\n\
-         replay_seconds = {}\nbitrate_mbps = {}\nfps = {}\nmonitor = {}\nvideo_size = {size}\nstretch = {}\nhevc = {}\nmouse = {}\nreplay_in = {}\npc_sound = {}\ngame_sound_only = {}\npc_volume = {}\nmic = {}\nmic_muted = {}\nmic_volume = {}\nmic_device = {}\nmic_own_file = {}\ncrust_volume = {}\n\
-         save_replay_key = {}\nrecord_key = {}\non_off_key = {}\ndiscord_copy_key = {}\nmic_key = {}\nstart_with_windows = {}\nstart_turned_on = {}\nauto_on_off = {}\noutput_folder = {}\ndesktop_folder = {}\nsettings_window_size = {}x{}\n",
+         replay_seconds = {}\nbitrate_mbps = {}\nfps = {}\nmonitor = {}\nvideo_size = {size}\nstretch = {}\nhevc = {}\nmouse = {}\nreplay_in = {}\npc_sound = {}\ngame_sound_only = {}\noutput_device = {}\npc_volume = {}\nmic = {}\nmic_muted = {}\nmic_volume = {}\nmic_device = {}\nmic_own_file = {}\ncrust_volume = {}\n\
+         save_replay_key = {}\nrecord_key = {}\non_off_key = {}\ndiscord_copy_key = {}\nmic_key = {}\nscreenshot_key = {}\nstart_with_windows = {}\nstart_turned_on = {}\nauto_on_off = {}\noutput_folder = {}\ndesktop_folder = {}\nsettings_window_size = {}x{}\n",
         c.replay_seconds,
         c.bitrate_mbps,
         c.fps,
@@ -181,6 +187,7 @@ fn to_text(c: &Config, base: &Path) -> String {
         if c.drive { "drive" } else { "ram" },
         if c.pc_sound { "on" } else { "off" },
         if c.game_only { "on" } else { "off" },
+        c.output_device,
         c.pc_volume,
         if c.mic { "on" } else { "off" },
         if c.mic_muted { "on" } else { "off" },
@@ -193,6 +200,7 @@ fn to_text(c: &Config, base: &Path) -> String {
         c.on_off_key.saved(),
         c.discord_key.saved(),
         c.mic_key.saved(),
+        c.shot_key.saved(),
         if c.autostart { "on" } else { "off" },
         if c.autostart_on { "on" } else { "off" },
         if c.auto_on_off { "on" } else { "off" },
@@ -245,6 +253,7 @@ fn parse(text: &str, base: &Path) -> Result<Config, String> {
             "mic_muted" => c.mic_muted = switch()?,
             "mic_volume" => c.mic_volume = number(*MIC_VOLUMES.start(), *MIC_VOLUMES.end())?,
             "mic_device" => c.mic_device = value.into(),
+            "output_device" => c.output_device = value.into(),
             "mic_own_file" => c.mic_file = switch()?,
             "crust_volume" => c.own_volume = number(*OWN_VOLUMES.start(), *OWN_VOLUMES.end())?,
             "save_replay_key" => c.save_key = parse_hotkey(value)?,
@@ -252,6 +261,9 @@ fn parse(text: &str, base: &Path) -> Result<Config, String> {
             "on_off_key" => c.on_off_key = parse_hotkey(value)?,
             "discord_copy_key" => c.discord_key = parse_hotkey(value)?,
             "mic_key" => c.mic_key = parse_hotkey(value)?,
+            // From a version that had them.
+            "short_clip_key" | "short_clip_seconds" => {}
+            "screenshot_key" => c.shot_key = parse_hotkey(value)?,
             "start_with_windows" => c.autostart = switch()?,
             "start_turned_on" => c.autostart_on = switch()?,
             "desktop_folder" => c.desktop_folder = switch()?,
@@ -265,11 +277,13 @@ fn parse(text: &str, base: &Path) -> Result<Config, String> {
             _ => return Err(format!("Unknown setting: {line}")),
         }
     }
-    // Settings from before this key existed may use its normal one for something else.
-    let taken = [&c.save_key, &c.record_key, &c.on_off_key, &c.discord_key];
-    if taken.contains(&&c.mic_key) {
-        let free = (0x70..=0x7B).filter_map(|vk| hotkey_from(2, vk).ok()).find(|k| !taken.contains(&k));
-        c.mic_key = free.unwrap();
+    // Settings from before these keys existed may use their normal ones for something else.
+    let mut taken = vec![c.save_key.clone(), c.record_key.clone(), c.on_off_key.clone(), c.discord_key.clone()];
+    for key in [&mut c.mic_key, &mut c.shot_key] {
+        if taken.contains(key) {
+            *key = (0x70..=0x7B).filter_map(|vk| hotkey_from(2, vk).ok()).find(|k| !taken.contains(k)).unwrap();
+        }
+        taken.push(key.clone());
     }
     Ok(c)
 }
@@ -359,6 +373,7 @@ mod tests {
         c.mic_file = true;
         c.own_volume = 35;
         c.mic_device = "{0.0.1.00000000}.{22e123ab-b54f}".into();
+        c.output_device = "{0.0.0.00000000}.{33e123ab-b54f}".into();
         c.autostart = true;
         c.auto_on_off = true;
         c.window_size = (900, 700);
@@ -366,6 +381,7 @@ mod tests {
         c.on_off_key = hotkey_from(3, 0x4F).unwrap();
         c.discord_key = hotkey_from(3, 0x44).unwrap();
         c.mic_key = hotkey_from(2, 0xBB).unwrap();
+        c.shot_key = hotkey_from(3, 0x4C).unwrap();
         for output in ["X:\\app", "X:\\app\\My Clips", "E:\\Clips"] {
             c.output = output.into();
             // Compared as text, because "X:\app\." and "X:\app" are the same folder.
@@ -430,6 +446,7 @@ mod tests {
         let mic = |text| parse(text, Path::new(".")).unwrap().mic_key.text;
         assert_eq!(mic("record_key = Ctrl+F9"), "Ctrl+F6");
         assert_eq!(mic("record_key = Ctrl+F6\nsave_replay_key = Ctrl+F1"), "Ctrl+F2");
+        assert_eq!(parse("save_replay_key = Ctrl+F11", Path::new(".")).unwrap().shot_key.text, "Ctrl+F1");
     }
 
     #[test]

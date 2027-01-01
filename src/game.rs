@@ -9,9 +9,15 @@ use windows::core::PWSTR;
 
 /// Apps that can cover the whole screen without being a game, by file name.
 const NOT_GAMES: &[&str] = &[
-    "applicationframehost", "brave", "capcut", "chrome", "claude", "code", "discord", "explorer", "firefox", "lockapp",
-    "mpc-hc64", "msedge", "mstsc", "nvidia app", "nvidia overlay", "obs64", "opera", "photos", "powerpnt", "searchhost",
-    "shellexperiencehost", "snippingtool", "spotify", "startmenuexperiencehost", "textinputhost", "vivaldi", "vlc", "zen",
+    "acrobat", "adobe premiere pro", "afterfx", "applicationframehost", "arc", "blender", "brave", "capcut", "chatgpt",
+    "chrome", "chromium", "claude", "code", "cursor", "devenv", "discord", "excel", "explorer", "figma", "firefox",
+    "flameshot", "floorp", "gamebar", "greenshot", "jellyfinmediaplayer", "kodi", "librewolf", "lightshot", "lockapp",
+    "logonui", "medal", "microsoft.media.player", "mpc-be64", "mpc-hc", "mpc-hc64", "mpv", "ms-teams", "msedge", "mstsc",
+    "notion", "nvidia app", "nvidia overlay", "obs64", "obsidian", "opera", "photos", "photoshop", "playnite.fullscreenapp",
+    "plex", "potplayer", "potplayermini64", "powerpnt", "resolve", "screenclippinghost", "searchhost", "sharex",
+    "shellexperiencehost", "slack", "snippingtool", "spotify", "startmenuexperiencehost", "steam", "steamwebhelper",
+    "stremio", "teams", "telegram", "textinputhost", "thorium", "vivaldi", "vlc", "waterfox", "whatsapp", "winword",
+    "wmplayer", "zen", "zoom",
 ];
 
 #[derive(Clone, Copy)]
@@ -71,6 +77,12 @@ impl Game {
         Game { window: HWND::default(), process }
     }
 
+    /// Whether it may draw with OpenGL, like Minecraft and Counter-Strike 1.6. Windows does not tell, but such a window
+    /// keeps its own device context. Some games with DirectX do too, those of Unreal Engine don't.
+    pub fn may_be_opengl(&self) -> bool {
+        unsafe { GetClassLongW(self.window, GCL_STYLE) & CS_OWNDC.0 != 0 }
+    }
+
     pub fn is_running(&self) -> bool {
         unsafe {
             match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, self.process) {
@@ -125,6 +137,21 @@ mod tests {
             ("..", None),
         ] {
             assert_eq!(clean(title).as_deref(), name, "{title}");
+        }
+    }
+
+    #[test]
+    fn tells_opengl_games_apart() {
+        unsafe extern "system" fn plain(w: HWND, m: u32, a: WPARAM, l: LPARAM) -> LRESULT {
+            unsafe { DefWindowProcW(w, m, a, l) }
+        }
+        for (class, style, opengl) in [(windows::core::w!("CrustOpenGl"), CS_OWNDC | CS_HREDRAW, true), (windows::core::w!("CrustOther"), CS_DBLCLKS, false)] {
+            unsafe {
+                RegisterClassW(&WNDCLASSW { style, lpfnWndProc: Some(plain), lpszClassName: class, ..Default::default() });
+                let window = CreateWindowExW(Default::default(), class, None, WS_POPUP, 0, 0, 64, 64, None, None, None, None).unwrap();
+                assert_eq!(Game { window, process: 0 }.may_be_opengl(), opengl);
+                let _ = DestroyWindow(window);
+            }
         }
     }
 

@@ -1,5 +1,5 @@
-//! HEVC from the encoder in NVIDIA's driver, asked directly. Windows can use the same encoder, but not its
-//! B-frames, and those look much better in small files. The layouts and numbers come from NVIDIA's nvEncodeAPI.h.
+//! The encoder in NVIDIA's driver, asked directly. Windows can use the same encoder, but not its B-frames, which look
+//! much better in small files, and recording through Windows takes a third more CPU. The layouts and numbers come from NVIDIA's nvEncodeAPI.h.
 
 use crate::buffer::{Packet, SECOND};
 use crate::scale::{self, Scaler, Target};
@@ -7,9 +7,10 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::mem::{size_of, transmute, zeroed};
 use std::ptr::null_mut;
-use windows::Win32::Foundation::E_FAIL;
+use windows::Win32::Foundation::{CloseHandle, E_FAIL, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::{Error, GUID, Interface, Result, s, w};
 
 const API: u32 = 13 | 1 << 24;
@@ -22,9 +23,14 @@ const fn version(n: u32) -> u32 {
 const EXTENDED: u32 = 1 << 31;
 
 const HEVC: GUID = GUID::from_u128(0x790cdc88_4522_4d7b_9425_bda9975f7603);
+const H264: GUID = GUID::from_u128(0x6bc82762_4e63_4ca4_aa85_1e50f321f6bf);
+const H264_HIGH: GUID = GUID::from_u128(0xe7cbc309_4f7a_4b89_af2a_d537c92be310);
 const HEVC_MAIN: GUID = GUID::from_u128(0xb514c39a_b55b_40fa_878f_f1253b4dfdec);
 const PRESET_P5: GUID = GUID::from_u128(0x21c6e6b4_297a_4cba_998f_b6cbde72ade3);
+/// A third less work for the chip than P3 and Windows' way. It only looks a little worse at low bit rates.
+const PRESET_P1: GUID = GUID::from_u128(0xfc0a8d3e_45f8_4cf8_80c7_298871590ebf);
 const HIGH_QUALITY: u32 = 1;
+const LOW_LATENCY: u32 = 2;
 const VARIABLE_BITRATE: u32 = 1;
 const NV12: u32 = 1;
 const WHOLE_FRAME: u32 = 1;
@@ -36,6 +42,9 @@ const MAX_B_FRAMES: u32 = 0;
 // Places in `RateControl::rest`. The lookahead is the upper half of its number.
 const LOOKAHEAD: usize = 12;
 const MULTI_PASS: usize = 15;
+/// How many older frames the encoder keeps, in `HevcConfig::refresh_to_layers` and `H264Config::planes_to_slices`.
+const HEVC_KEPT: usize = 2;
+const H264_KEPT: usize = 12;
 /// In `RateControl::switches`.
 const TEMPORAL_AQ: u32 = 1 << 8;
 
@@ -48,6 +57,8 @@ const ENCODE_PICTURE: usize = 16;
 const LOCK_BITSTREAM: usize = 17;
 const UNLOCK_BITSTREAM: usize = 18;
 const GET_SEQUENCE_PARAMS: usize = 22;
+const REGISTER_EVENT: usize = 23;
+const UNREGISTER_EVENT: usize = 24;
 const MAP_INPUT: usize = 25;
 const UNMAP_INPUT: usize = 26;
 const DESTROY_ENCODER: usize = 27;
@@ -121,6 +132,16 @@ struct HevcConfig {
 }
 
 #[repr(C)]
+struct H264Config {
+    switches_to_level: [u32; 2],
+    keyframe_period: u32,
+    planes_to_slices: [u32; 15],
+    colors: Colors,
+    rest: [u32; 216],
+    reserved: [Pointer; 93],
+}
+
+#[repr(C)]
 struct Config {
     version: u32,
     profile: GUID,
@@ -186,6 +207,15 @@ struct CreateBitstream {
     bitstream: Pointer,
     old_pointer: Pointer,
     reserved: [u32; 58],
+    reserved2: [Pointer; 64],
+}
+
+#[repr(C)]
+struct Event {
+    version: u32,
+    reserved: u32,
+    event: HANDLE,
+    rest: [u32; 254],
     reserved2: [Pointer; 64],
 }
 
@@ -262,16 +292,24 @@ const _: () = {
     assert!(size_of::<RateControl>() == 128);
     assert!(size_of::<Colors>() == 112);
     assert!(size_of::<HevcConfig>() == 1792);
+    assert!(size_of::<H264Config>() == 1792);
     assert!(size_of::<Config>() == 3584);
     assert!(size_of::<PresetConfig>() == 5128);
     assert!(size_of::<Initialize>() == 1800);
     assert!(size_of::<SequenceParams>() == 1544);
     assert!(size_of::<CreateBitstream>() == 776);
+    assert!(size_of::<Event>() == 1544);
     assert!(size_of::<Register>() == 1536);
     assert!(size_of::<Map>() == 1544);
     assert!(size_of::<Picture>() == 3352);
     assert!(size_of::<Lock>() == 1544);
 };
+
+/// An open encoder. Closes when dropped, so whoever owns it lets go of its own things first.
+struct Session {
+    functions: Box<Functions>,
+    pointer: Pointer,
+}
 
 /// One frame on its way through the encoder.
 struct Slot {
@@ -283,8 +321,7 @@ struct Slot {
 }
 
 pub struct Encoder {
-    functions: Box<Functions>,
-    session: Pointer,
+    session: Session,
     scaler: Scaler,
     size: [u32; 2],
     frame_time: i64,
@@ -304,11 +341,9 @@ fn check(status: i32, what: usize) -> Result<()> {
     if status == 0 { Ok(()) } else { Err(Error::new(E_FAIL, format!("NVIDIA encoder error {status} in step {what}"))) }
 }
 
-impl Encoder {
-    /// Fails on other cards, on cards without B-frames and with old drivers.
-    pub fn new(device: &ID3D11Device, from: [u32; 2], size: [u32; 2], fps: u32, bitrate: u32) -> Result<Self> {
+impl Session {
+    fn open(device: &ID3D11Device) -> Result<Self> {
         unsafe {
-            let scaler = Scaler::new(device, from, size)?;
             let library = LoadLibraryExW(w!("nvEncodeAPI64.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)?;
             let create = GetProcAddress(library, s!("NvEncodeAPICreateInstance")).ok_or_else(Error::from_thread)?;
             let create: unsafe extern "system" fn(*mut Functions) -> i32 = transmute(create);
@@ -319,67 +354,12 @@ impl Encoder {
             let mut open: OpenSession = zeroed();
             (open.version, open.device, open.api) = (version(1), device.as_raw(), API);
             let start: unsafe extern "system" fn(*mut OpenSession, *mut Pointer) -> i32 = transmute(functions.list[OPEN_SESSION]);
-            let mut session = null_mut();
-            let status = start(&mut open, &mut session);
-            // From here on, dropping it closes the session.
-            let mut e = Encoder {
-                functions,
-                session,
-                scaler,
-                size,
-                frame_time: SECOND / fps as i64,
-                slots: Vec::new(),
-                busy: VecDeque::new(),
-                times: VecDeque::new(),
-                ahead: 0,
-                count: 0,
-                header: Vec::new(),
-            };
+            let mut pointer = null_mut();
+            let status = start(&mut open, &mut pointer);
+            // From here on, dropping it closes the encoder.
+            let session = Session { functions, pointer };
             check(status, OPEN_SESSION)?;
-            if e.caps(MAX_B_FRAMES)? == 0 {
-                return Err(Error::new(E_FAIL, "This NVIDIA card has no B-frames for HEVC"));
-            }
-
-            let mut preset: Box<PresetConfig> = Box::new(zeroed());
-            (preset.version, preset.config.version) = (version(5) | EXTENDED, version(9) | EXTENDED);
-            let get: unsafe extern "system" fn(Pointer, GUID, GUID, u32, *mut PresetConfig) -> i32 =
-                transmute(e.functions.list[GET_PRESET_CONFIG]);
-            check(get(e.session, HEVC, PRESET_P5, HIGH_QUALITY, &mut *preset), GET_PRESET_CONFIG)?;
-            let config = &mut preset.config;
-            config.profile = HEVC_MAIN;
-            config.gop = fps * 5;
-            config.hevc.keyframe_period = config.gop;
-            let rate = &mut config.rate;
-            (rate.mode, rate.average, rate.max, rate.buffer) = (VARIABLE_BITRATE, bitrate, bitrate * 2, bitrate * 3);
-            // Looks at every frame twice, at full size. Sharper for the same number of bytes.
-            rate.rest[MULTI_PASS] = 2;
-            // Gives more bytes to the parts that stay the same over several frames.
-            rate.switches |= TEMPORAL_AQ;
-            let colors = &mut config.hevc.colors;
-            (colors.signal_present, colors.format, colors.full_range) = (1, 5, 0);
-            (colors.description_present, colors.primaries, colors.transfer, colors.matrix) = (1, 1, 1, 1); // BT.709
-            e.ahead = (config.interval - 1).max(0) as i64;
-            let lookahead = config.rate.rest[LOOKAHEAD] >> 16;
-
-            let mut first: Box<Initialize> = Box::new(zeroed());
-            first.version = version(7) | EXTENDED;
-            (first.codec, first.preset, first.tuning) = (HEVC, PRESET_P5, HIGH_QUALITY);
-            (first.size, first.shape, first.max_size) = (e.size, e.size, e.size);
-            (first.fps, first.decides_types, first.config) = ([fps, 1], 1, config);
-            check(e.call(INITIALIZE, &mut *first), INITIALIZE)?;
-
-            let (mut header, mut length) = (vec![0u8; 512], 0);
-            let mut params: SequenceParams = zeroed();
-            (params.version, params.room) = (version(1), header.len() as u32);
-            (params.data, params.length) = (header.as_mut_ptr() as _, &mut length);
-            check(e.call(GET_SEQUENCE_PARAMS, &mut params), GET_SEQUENCE_PARAMS)?;
-            header.truncate(length as usize);
-            e.header = header;
-
-            for _ in 0..e.ahead as u32 + lookahead + 4 {
-                e.add_slot(device)?;
-            }
-            Ok(e)
+            Ok(session)
         }
     }
 
@@ -387,7 +367,7 @@ impl Encoder {
     unsafe fn call<T>(&self, function: usize, data: *mut T) -> i32 {
         unsafe {
             let f: unsafe extern "system" fn(Pointer, Pointer) -> i32 = transmute(self.functions.list[function]);
-            f(self.session, data as Pointer)
+            f(self.pointer, data as Pointer)
         }
     }
 
@@ -397,25 +377,150 @@ impl Encoder {
             (caps.version, caps.which) = (version(1), which);
             let mut value = 0;
             let get: unsafe extern "system" fn(Pointer, GUID, *mut Caps, *mut i32) -> i32 = transmute(self.functions.list[GET_CAPS]);
-            check(get(self.session, HEVC, &mut caps, &mut value), GET_CAPS)?;
+            check(get(self.pointer, HEVC, &mut caps, &mut value), GET_CAPS)?;
             Ok(value)
         }
     }
 
-    fn add_slot(&mut self, device: &ID3D11Device) -> Result<()> {
+    fn preset(&self, codec: GUID, preset: GUID, tuning: u32) -> Result<Box<PresetConfig>> {
         unsafe {
-            let texture = scale::texture(device, self.size, D3D11_BIND_RENDER_TARGET)?;
-            let target = self.scaler.target(device, &texture)?;
+            let mut config: Box<PresetConfig> = Box::new(zeroed());
+            (config.version, config.config.version) = (version(5) | EXTENDED, version(9) | EXTENDED);
+            let get: unsafe extern "system" fn(Pointer, GUID, GUID, u32, *mut PresetConfig) -> i32 =
+                transmute(self.functions.list[GET_PRESET_CONFIG]);
+            check(get(self.pointer, codec, preset, tuning, &mut *config), GET_PRESET_CONFIG)?;
+            Ok(config)
+        }
+    }
+
+    fn start(&self, (codec, preset, tuning): (GUID, GUID, u32), size: [u32; 2], fps: u32, config: &mut Config, events: bool) -> Result<()> {
+        unsafe {
+            let mut first: Box<Initialize> = Box::new(zeroed());
+            first.version = version(7) | EXTENDED;
+            (first.codec, first.preset, first.tuning) = (codec, preset, tuning);
+            (first.size, first.shape, first.max_size) = (size, size, size);
+            (first.fps, first.decides_types, first.config) = ([fps, 1], 1, config);
+            first.asynchronous = events as u32;
+            check(self.call(INITIALIZE, &mut *first), INITIALIZE)
+        }
+    }
+
+    fn header(&self) -> Result<Vec<u8>> {
+        unsafe {
+            let (mut header, mut length) = (vec![0u8; 512], 0);
+            let mut params: SequenceParams = zeroed();
+            (params.version, params.room) = (version(1), header.len() as u32);
+            (params.data, params.length) = (header.as_mut_ptr() as _, &mut length);
+            check(self.call(GET_SEQUENCE_PARAMS, &mut params), GET_SEQUENCE_PARAMS)?;
+            header.truncate(length as usize);
+            Ok(header)
+        }
+    }
+
+    fn register(&self, texture: &ID3D11Texture2D, size: [u32; 2]) -> Result<Pointer> {
+        unsafe {
             let mut register: Register = zeroed();
-            (register.version, register.size, register.format) = (version(5), self.size, NV12);
+            (register.version, register.size, register.format) = (version(5), size, NV12);
             register.resource = texture.as_raw();
             check(self.call(REGISTER_RESOURCE, &mut register), REGISTER_RESOURCE)?;
-            self.slots.push(Slot { target, registered: register.registered, mapped: null_mut(), bitstream: null_mut() });
+            Ok(register.registered)
+        }
+    }
+
+    /// Makes the encoder wait for what the graphics card still draws on it.
+    fn map(&self, registered: Pointer) -> Result<Pointer> {
+        unsafe {
+            let mut map: Map = zeroed();
+            (map.version, map.registered) = (version(4), registered);
+            check(self.call(MAP_INPUT, &mut map), MAP_INPUT)?;
+            Ok(map.mapped)
+        }
+    }
+
+    fn event(&self, function: usize, event: HANDLE) -> i32 {
+        unsafe {
+            let mut about: Event = zeroed();
+            (about.version, about.event) = (version(2), event);
+            self.call(function, &mut about)
+        }
+    }
+
+    fn bitstream(&self) -> Result<Pointer> {
+        unsafe {
             let mut bitstream: CreateBitstream = zeroed();
             bitstream.version = version(1);
             check(self.call(CREATE_BITSTREAM, &mut bitstream), CREATE_BITSTREAM)?;
-            self.slots.last_mut().unwrap().bitstream = bitstream.bitstream;
+            Ok(bitstream.bitstream)
         }
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        if !self.pointer.is_null() {
+            unsafe { self.call::<c_void>(DESTROY_ENCODER, null_mut()) };
+        }
+    }
+}
+
+impl Colors {
+    fn set(&mut self) {
+        (self.signal_present, self.format, self.full_range) = (1, 5, 0);
+        (self.description_present, self.primaries, self.transfer, self.matrix) = (1, 1, 1, 1); // BT.709
+    }
+}
+
+impl Encoder {
+    /// Fails on other cards, on cards without B-frames and with old drivers.
+    pub fn new(device: &ID3D11Device, from: [u32; 2], size: [u32; 2], fps: u32, bitrate: u32) -> Result<Self> {
+        let scaler = Scaler::new(device, from, size)?;
+        let session = Session::open(device)?;
+        let mut e = Encoder {
+            session,
+            scaler,
+            size,
+            frame_time: SECOND / fps as i64,
+            slots: Vec::new(),
+            busy: VecDeque::new(),
+            times: VecDeque::new(),
+            ahead: 0,
+            count: 0,
+            header: Vec::new(),
+        };
+        if e.session.caps(MAX_B_FRAMES)? == 0 {
+            return Err(Error::new(E_FAIL, "This NVIDIA card has no B-frames for HEVC"));
+        }
+
+        let mut preset = e.session.preset(HEVC, PRESET_P5, HIGH_QUALITY)?;
+        let config = &mut preset.config;
+        config.profile = HEVC_MAIN;
+        config.gop = fps * 5;
+        config.hevc.keyframe_period = config.gop;
+        let rate = &mut config.rate;
+        (rate.mode, rate.average, rate.max, rate.buffer) = (VARIABLE_BITRATE, bitrate, bitrate * 2, bitrate * 3);
+        // Looks at every frame twice, at full size. Sharper for the same number of bytes.
+        rate.rest[MULTI_PASS] = 2;
+        // Gives more bytes to the parts that stay the same over several frames.
+        rate.switches |= TEMPORAL_AQ;
+        config.hevc.colors.set();
+        e.ahead = (config.interval - 1).max(0) as i64;
+        let lookahead = config.rate.rest[LOOKAHEAD] >> 16;
+
+        e.session.start((HEVC, PRESET_P5, HIGH_QUALITY), e.size, fps, config, false)?;
+        e.header = e.session.header()?;
+
+        for _ in 0..e.ahead as u32 + lookahead + 4 {
+            e.add_slot(device)?;
+        }
+        Ok(e)
+    }
+
+    fn add_slot(&mut self, device: &ID3D11Device) -> Result<()> {
+        let texture = scale::texture(device, self.size, D3D11_BIND_RENDER_TARGET)?;
+        let target = self.scaler.target(device, &texture)?;
+        let registered = self.session.register(&texture, self.size)?;
+        self.slots.push(Slot { target, registered, mapped: null_mut(), bitstream: null_mut() });
+        self.slots.last_mut().unwrap().bitstream = self.session.bitstream()?;
         Ok(())
     }
 
@@ -428,16 +533,14 @@ impl Encoder {
         unsafe {
             self.scaler.draw(texture, slice, &self.slots[n].target);
 
-            let mut map: Map = zeroed();
-            (map.version, map.registered) = (version(4), self.slots[n].registered);
-            check(self.call(MAP_INPUT, &mut map), MAP_INPUT)?;
-            self.slots[n].mapped = map.mapped;
+            let mapped = self.session.map(self.slots[n].registered)?;
+            self.slots[n].mapped = mapped;
 
             let mut picture: Picture = zeroed();
             (picture.version, picture.size, picture.pitch) = (version(7) | EXTENDED, self.size, self.size[0]);
             (picture.index, picture.time, picture.duration) = (self.count as u32, pts as u64, self.frame_time as u64);
-            (picture.input, picture.output) = (map.mapped, self.slots[n].bitstream);
-            (picture.format, picture.structure) = (map.format, WHOLE_FRAME);
+            (picture.input, picture.output) = (mapped, self.slots[n].bitstream);
+            (picture.format, picture.structure) = (NV12, WHOLE_FRAME);
             if self.count == 0 {
                 // Windows throws away frames from before the start, so the first ones share the time of one frame.
                 self.times.extend((0..=self.ahead).map(|n| pts + n * self.frame_time / (self.ahead + 1)));
@@ -446,7 +549,7 @@ impl Encoder {
             }
             self.count += 1;
             self.busy.push_back(n);
-            match self.call(ENCODE_PICTURE, &mut picture) {
+            match self.session.call(ENCODE_PICTURE, &mut picture) {
                 NEED_MORE_INPUT => Ok(()),
                 status => {
                     check(status, ENCODE_PICTURE)?;
@@ -460,7 +563,7 @@ impl Encoder {
         unsafe {
             let mut end: Picture = zeroed();
             (end.version, end.flags) = (version(7) | EXTENDED, END_OF_STREAM);
-            check(self.call(ENCODE_PICTURE, &mut end), ENCODE_PICTURE)?;
+            check(self.session.call(ENCODE_PICTURE, &mut end), ENCODE_PICTURE)?;
         }
         self.collect(out)
     }
@@ -471,12 +574,12 @@ impl Encoder {
             unsafe {
                 let mut lock: Lock = zeroed();
                 (lock.version, lock.bitstream) = (version(2) | EXTENDED, self.slots[n].bitstream);
-                check(self.call(LOCK_BITSTREAM, &mut lock), LOCK_BITSTREAM)?;
+                check(self.session.call(LOCK_BITSTREAM, &mut lock), LOCK_BITSTREAM)?;
                 let data = std::slice::from_raw_parts(lock.data, lock.length as usize).into();
                 let packet = Packet { pts: lock.time as i64, key: lock.kind == KEYFRAME, data };
-                self.call(UNLOCK_BITSTREAM, self.slots[n].bitstream);
+                self.session.call(UNLOCK_BITSTREAM, self.slots[n].bitstream);
                 let mapped = std::mem::replace(&mut self.slots[n].mapped, null_mut());
-                self.call(UNMAP_INPUT, mapped);
+                self.session.call(UNMAP_INPUT, mapped);
                 let decode = self.times.pop_front().unwrap_or(packet.pts);
                 out(packet, decode)?;
             }
@@ -487,20 +590,190 @@ impl Encoder {
 
 impl Drop for Encoder {
     fn drop(&mut self) {
-        if self.session.is_null() {
-            return;
-        }
         unsafe {
             for s in &self.slots {
                 if !s.mapped.is_null() {
-                    self.call(UNMAP_INPUT, s.mapped);
+                    self.session.call(UNMAP_INPUT, s.mapped);
                 }
-                self.call(UNREGISTER_RESOURCE, s.registered);
+                self.session.call(UNREGISTER_RESOURCE, s.registered);
                 if !s.bitstream.is_null() {
-                    self.call(DESTROY_BITSTREAM, s.bitstream);
+                    self.session.call(DESTROY_BITSTREAM, s.bitstream);
                 }
             }
-            self.call::<c_void>(DESTROY_ENCODER, null_mut());
+        }
+    }
+}
+
+/// A picture for `Live`.
+struct Input {
+    texture: ID3D11Texture2D,
+    registered: Pointer,
+    /// Stays until another picture is drawn on it, so a still screen can be encoded again.
+    mapped: Pointer,
+}
+
+/// Where the driver puts a frame, and what it sets when the frame is there.
+#[derive(Clone, Copy)]
+struct Output {
+    bitstream: Pointer,
+    event: HANDLE,
+}
+
+/// For recording: every frame comes out as soon as it is ready, and nothing ever waits.
+pub struct Live {
+    session: Session,
+    device: ID3D11Device,
+    size: [u32; 2],
+    frame_time: i64,
+    inputs: Vec<Input>,
+    /// The input with the newest picture.
+    last: Option<usize>,
+    free: Vec<Output>,
+    /// The input and the output of frames that have not come out yet, oldest first.
+    busy: VecDeque<(usize, Output)>,
+    count: u32,
+}
+
+/// Frames in the encoder at once. More means that the graphics card can't keep up.
+const ROOM: usize = 8;
+
+impl Live {
+    /// Fails on other cards and with old drivers.
+    pub fn new(device: &ID3D11Device, size: [u32; 2], fps: u32, bitrate: u32, hevc: bool) -> Result<Self> {
+        let session = Session::open(device)?;
+        let (codec, profile) = if hevc { (HEVC, HEVC_MAIN) } else { (H264, H264_HIGH) };
+        let mut preset = session.preset(codec, PRESET_P1, LOW_LATENCY)?;
+        let config = &mut preset.config;
+        // A keyframe every second.
+        (config.profile, config.gop, config.interval) = (profile, fps, 1);
+        // With a higher limit, a match uses it all the time after a calm menu.
+        (config.rate.mode, config.rate.average, config.rate.max) = (VARIABLE_BITRATE, bitrate, bitrate);
+        // One older frame looks the same as the driver's own number, and reserves 70 MB less at 1440p.
+        if hevc {
+            config.hevc.refresh_to_layers[HEVC_KEPT] = 1;
+            config.hevc.keyframe_period = fps;
+            config.hevc.colors.set();
+        } else {
+            // The same room holds the settings of H.264, in another order.
+            let h264 = unsafe { &mut *(&raw mut config.hevc).cast::<H264Config>() };
+            h264.planes_to_slices[H264_KEPT] = 1;
+            h264.keyframe_period = fps;
+            h264.colors.set();
+        }
+        session.start((codec, PRESET_P1, LOW_LATENCY), size, fps, config, true)?;
+        let mut live = Live {
+            session,
+            device: device.clone(),
+            size,
+            frame_time: SECOND / fps as i64,
+            inputs: Vec::new(),
+            last: None,
+            free: Vec::new(),
+            busy: VecDeque::new(),
+            count: 0,
+        };
+        // Whatever this card can't do shows up here, while Windows' way can still be used.
+        live.add_output()?;
+        live.add_input()?;
+        Ok(live)
+    }
+
+    /// Each takes 5 MB, so there are only as many as were needed at once.
+    fn add_output(&mut self) -> Result<()> {
+        let (bitstream, event) = unsafe { (self.session.bitstream()?, CreateEventW(None, false, false, None)?) };
+        self.free.push(Output { bitstream, event });
+        check(self.session.event(REGISTER_EVENT, event), REGISTER_EVENT)
+    }
+
+    fn add_input(&mut self) -> Result<usize> {
+        let texture = scale::texture(&self.device, self.size, D3D11_BIND_RENDER_TARGET)?;
+        let registered = self.session.register(&texture, self.size)?;
+        self.inputs.push(Input { texture, registered, mapped: null_mut() });
+        Ok(self.inputs.len() - 1)
+    }
+
+    /// Hands over every finished frame, without waiting for more.
+    pub fn poll(&mut self, mut out: impl FnMut(Packet)) -> Result<()> {
+        while let Some(&(_, output)) = self.busy.front() {
+            unsafe {
+                if WaitForSingleObject(output.event, 0) != WAIT_OBJECT_0 {
+                    return Ok(());
+                }
+                self.busy.pop_front();
+                self.free.push(output);
+                let mut lock: Lock = zeroed();
+                (lock.version, lock.bitstream) = (version(2) | EXTENDED, output.bitstream);
+                check(self.session.call(LOCK_BITSTREAM, &mut lock), LOCK_BITSTREAM)?;
+                let data = std::slice::from_raw_parts(lock.data, lock.length as usize).into();
+                let packet = Packet { pts: lock.time as i64, key: lock.kind == KEYFRAME, data };
+                self.session.call(UNLOCK_BITSTREAM, output.bitstream);
+                out(packet);
+            }
+        }
+        Ok(())
+    }
+
+    /// False when the encoder was too busy and the frame was dropped. `draw` puts a new picture on a texture.
+    /// Without it the last one is used again.
+    pub fn encode(&mut self, pts: i64, draw: Option<impl FnOnce(&ID3D11Texture2D) -> Result<()>>) -> Result<bool> {
+        if self.free.is_empty() && self.busy.len() < ROOM {
+            self.add_output()?;
+        }
+        let Some(&output) = self.free.last() else { return Ok(false) };
+        let n = match (draw, self.last) {
+            (None, Some(last)) => last,
+            (None, None) => return Ok(false),
+            (Some(draw), last) => {
+                let unused = |n: &usize| Some(*n) != last && self.busy.iter().all(|b| b.0 != *n);
+                let n = match (0..self.inputs.len()).find(unused) {
+                    Some(n) => n,
+                    None => self.add_input()?,
+                };
+                let mapped = std::mem::replace(&mut self.inputs[n].mapped, null_mut());
+                if !mapped.is_null() {
+                    unsafe { self.session.call(UNMAP_INPUT, mapped) };
+                }
+                draw(&self.inputs[n].texture)?;
+                self.inputs[n].mapped = self.session.map(self.inputs[n].registered)?;
+                self.last = Some(n);
+                n
+            }
+        };
+        unsafe {
+            let mut picture: Picture = zeroed();
+            (picture.version, picture.size, picture.pitch) = (version(7) | EXTENDED, self.size, self.size[0]);
+            (picture.index, picture.time, picture.duration) = (self.count, pts as u64, self.frame_time as u64);
+            (picture.input, picture.output) = (self.inputs[n].mapped, output.bitstream);
+            picture.event = output.event.0;
+            (picture.format, picture.structure) = (NV12, WHOLE_FRAME);
+            check(self.session.call(ENCODE_PICTURE, &mut picture), ENCODE_PICTURE)?;
+        }
+        self.count += 1;
+        self.free.pop();
+        self.busy.push_back((n, output));
+        Ok(true)
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        unsafe {
+            // The encoder may still work on these. A broken driver may never answer.
+            for (_, output) in self.busy.drain(..) {
+                WaitForSingleObject(output.event, 500);
+                self.free.push(output);
+            }
+            for i in &self.inputs {
+                if !i.mapped.is_null() {
+                    self.session.call(UNMAP_INPUT, i.mapped);
+                }
+                self.session.call(UNREGISTER_RESOURCE, i.registered);
+            }
+            for output in &self.free {
+                self.session.call(DESTROY_BITSTREAM, output.bitstream);
+                self.session.event(UNREGISTER_EVENT, output.event);
+                let _ = CloseHandle(output.event);
+            }
         }
     }
 }

@@ -83,7 +83,7 @@ impl Timeline {
 
 /// Collects what the PC plays and the microphone, mixed or apart.
 pub fn run(shared: &Shared, config: &Config, stop: &AtomicBool, report: impl Fn(&str)) {
-    let mut game = Track::new(eRender, String::new());
+    let mut game = Track::new(eRender, config.output_device.clone());
     game.off = !config.pc_sound;
     game.game_only = config.game_only;
     let mut voice = config.mic.then(|| Track::new(eCapture, config.mic_device.clone()));
@@ -212,7 +212,9 @@ impl Track {
         let result = if self.off { Ok(()) } else { self.read() };
         self.timeline.idle(now(), &mut |p| self.packets.push_back(p));
         // No device, or it was unplugged. The track goes on in silence, and it is tried again.
-        let error = result.err()?.message();
+        let error = result.err()?;
+        // Windows has no text for most sound errors.
+        let error = if error.message().is_empty() { format!("Error {:#010x}", error.code().0) } else { error.message() };
         self.device = None;
         if error == self.last_error {
             return None;
@@ -238,7 +240,7 @@ impl Track {
                     let everything = |e: windows::core::Error| {
                         // Windows before 2020 can't do it. All sound is better than none.
                         crate::log(&format!("Game sound only: {}", e.message()));
-                        let (device, _) = find_device(self.devices.as_ref().unwrap(), self.kind, "")?;
+                        let (device, _) = find_device(self.devices.as_ref().unwrap(), self.kind, &self.wanted)?;
                         Device::open(&device, id.clone(), self.kind)
                     };
                     self.device = Some(Device::of_process(game.process, id.clone()).or_else(everything)?);
@@ -247,7 +249,18 @@ impl Track {
             }
             let (device, id) = find_device(self.devices.as_ref().unwrap(), self.kind, &self.wanted)?;
             if self.device.as_ref().is_none_or(|d| d.id != id) {
-                self.device = Some(Device::open(&device, id, self.kind)?);
+                match Device::open(&device, id, self.kind) {
+                    Ok(d) => self.device = Some(d),
+                    // Another app has the chosen output for itself. The default one is better than silence until it is free.
+                    Err(e) if self.kind == eRender && !self.wanted.is_empty() => {
+                        let (device, id) = find_device(self.devices.as_ref().unwrap(), self.kind, "")?;
+                        if self.device.as_ref().is_none_or(|d| d.id != id) {
+                            crate::log(&format!("The chosen output can't be used now ({:#010x}). Recording the Windows default.", e.code().0));
+                            self.device = Some(Device::open(&device, id, self.kind)?);
+                        }
+                    }
+                    Err(e) => return Err(e),
+                }
             }
         }
         self.collect()
@@ -285,13 +298,22 @@ fn id_of(device: &IMMDevice) -> Result<String> {
     }
 }
 
-/// The id and name of every microphone that is plugged in.
-pub fn microphones() -> Result<Vec<(String, String)>> {
+pub fn microphones() -> Vec<(String, String)> {
+    plugged_in(eCapture).unwrap_or_default()
+}
+
+/// Speakers and headsets.
+pub fn outputs() -> Vec<(String, String)> {
+    plugged_in(eRender).unwrap_or_default()
+}
+
+/// The id and name of every device that can be used now.
+fn plugged_in(kind: EDataFlow) -> Result<Vec<(String, String)>> {
     // PKEY_Device_FriendlyName
     const NAME: PROPERTYKEY = PROPERTYKEY { fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0), pid: 14 };
     unsafe {
         let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-        let list = devices.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE)?;
+        let list = devices.EnumAudioEndpoints(kind, DEVICE_STATE_ACTIVE)?;
         (0..list.GetCount()?)
             .map(|n| {
                 let device = list.Item(n)?;
@@ -529,21 +551,23 @@ mod tests {
     /// Needs a PC with a microphone. It opens each one for a moment and keeps nothing.
     #[test]
     #[ignore]
-    fn the_chosen_microphone_is_used() {
+    fn the_chosen_device_is_used() {
         let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        let opened = |wanted: &str| {
-            let mut track = Track::new(eCapture, wanted.into());
-            assert_eq!(track.poll(), None);
-            track.device.as_ref().unwrap().id.clone()
-        };
-        let normal = opened("");
-        let list = microphones().unwrap();
-        assert!(list.iter().any(|m| m.0 == normal));
-        for (id, name) in list {
-            println!("{name}");
-            assert_eq!(opened(&id), id);
+        for (kind, list, gone) in [(eCapture, microphones(), "{0.0.1.00000000}"), (eRender, outputs(), "{0.0.0.00000000}")] {
+            let opened = |wanted: &str| {
+                let mut track = Track::new(kind, wanted.into());
+                assert_eq!(track.poll(), None);
+                track.device.as_ref().unwrap().id.clone()
+            };
+            let normal = opened("");
+            assert!(list.iter().any(|m| m.0 == normal));
+            for (id, name) in list {
+                let used = opened(&id);
+                println!("{name}{}", if used == id { "" } else { ": in use" });
+                assert!(used == id || kind == eRender && used == normal);
+            }
+            assert_eq!(opened(&format!("{gone}.{{00000000-0000-0000-0000-000000000000}}")), normal, "unplugged");
         }
-        assert_eq!(opened("{0.0.1.00000000}.{00000000-0000-0000-0000-000000000000}"), normal, "unplugged");
     }
 
     #[test]

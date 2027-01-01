@@ -11,7 +11,6 @@ use windows::Win32::Graphics::GdiPlus::{
     UnitPixel, WrapModeTileFlipXY,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, Result, w};
@@ -86,7 +85,7 @@ unsafe fn run(release: &Release) -> Result<()> {
 
 unsafe fn talk(window: HWND, release: &Release, glass: bool) -> Result<()> {
     unsafe {
-        let dpi = GetDpiForSystem() as i32;
+        let dpi = crate::screens::dpi(crate::screens::main());
         let mut hover = None;
         let mut buttons = present(window, dpi, release, hover, glass)?;
         let mut size = RECT::default();

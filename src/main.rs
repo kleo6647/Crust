@@ -17,9 +17,11 @@ mod report;
 mod scale;
 mod screens;
 mod settings;
+mod shot;
 mod small;
 mod sound;
 mod toast;
+mod trim;
 mod update;
 mod video;
 
@@ -42,7 +44,6 @@ use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegDeleteKeyVa
 use windows::Win32::System::SystemInformation::{GetLocalTime, GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::{HOT_KEY_MODIFIERS, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey};
-use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_SYSTEM_AWARE, SetProcessDpiAwarenessContext};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, Result, w};
@@ -64,6 +65,7 @@ const ON_OFF: usize = 6;
 const SMALL: usize = 7;
 const UPDATE: usize = 8;
 const MIC: usize = 9;
+const SHOT: usize = 10;
 /// The timer that gives back start-up memory.
 const TRIM: usize = 2;
 /// The timer that looks for a new version: right after the start, then every hour, in case it was not possible before.
@@ -157,6 +159,8 @@ struct App {
     game: Option<Game>,
     /// The process of a game the user turned Crust off in, so it stays off.
     skip: u32,
+    /// Why the screen could not be captured, for when that is also why a replay is missing.
+    problem: String,
 }
 
 thread_local! {
@@ -206,15 +210,40 @@ impl App {
         toast::show(text, Look::On, None);
     }
 
+    fn nothing_yet(&self, title: &'static str) {
+        let text = if self.problem.is_empty() { "Nothing captured yet".into() } else { self.problem.clone() };
+        self.window.notify(Notice { title, text, ok: false, recording_ended: false });
+    }
+
+    fn take_screenshot(&mut self) {
+        if !self.shared.lock().unwrap().has_video() {
+            return self.nothing_yet("Screenshot not saved");
+        }
+        let volume = self.config.own_volume;
+        std::thread::spawn(move || sound::play(sound::SAVED, volume));
+        // There is no notification before it is saved, or it would be in the picture.
+        let (folder, kind) = self.place("Screenshot");
+        let shape = self.config.video_size.filter(|_| self.config.stretch);
+        let window = self.window;
+        *video::SHOT.lock().unwrap() = Some(Box::new(move |shot| {
+            unsafe {
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+            }
+            let save = || -> Result<PathBuf> {
+                let path = mp4::new_path(&folder, &kind, "png")?;
+                shot?.save(&path, shape)?;
+                Ok(path)
+            };
+            window.notify(match save() {
+                Ok(p) => Notice { title: "Screenshot saved", text: p.display().to_string(), ok: true, recording_ended: false },
+                Err(e) => Notice { title: "Screenshot not saved", text: e.message().to_string(), ok: false, recording_ended: false },
+            });
+        }));
+    }
+
     fn save_replay(&mut self) {
         let Some(snapshot) = self.shared.lock().unwrap().snapshot() else {
-            self.window.notify(Notice {
-                title: "Replay not saved",
-                text: "Nothing captured yet".into(),
-                ok: false,
-                recording_ended: false,
-            });
-            return;
+            return self.nothing_yet("Replay not saved");
         };
         self.saving("Saving replay");
         let (folder, kind) = self.place("Replay");
@@ -239,6 +268,7 @@ impl App {
             self.recording = true;
             let volume = self.config.own_volume;
             std::thread::spawn(move || sound::play(sound::ON, volume));
+            toast::show("Recording started", Look::On, None);
             let (sender, events) = mpsc::channel();
             self.shared.lock().unwrap().start_recording(sender);
             let (folder, kind) = self.place("Recording");
@@ -329,8 +359,13 @@ impl App {
             let volume = self.config.own_volume;
             std::thread::spawn(move || sound::play(sound::PROBLEM, volume));
         }
+        if n.title == "Screen capture problem" {
+            self.problem = n.text.clone();
+        }
+        // A short reason is shown right away. Windows' own notification has the long ones.
+        let text = if !n.ok && n.text.chars().count() <= 70 { format!("{}|{}", n.title, n.text) } else { n.title.into() };
         let clip = n.ok.then(|| n.text.lines().next().unwrap_or_default().into());
-        toast::show(n.title, if n.ok { Look::On } else { Look::Problem }, clip);
+        toast::show(text, if n.ok { Look::On } else { Look::Problem }, clip);
         // Windows keeps its own notification, so a problem can be read after the game.
         self.tray(NIM_MODIFY, (!n.ok).then_some(&n));
     }
@@ -410,15 +445,22 @@ fn has_no_chip() -> bool {
 }
 
 fn unregister_hotkeys(window: HWND) {
-    for id in [SAVE, RECORD, ON_OFF, SMALL, MIC] {
+    for id in [SAVE, RECORD, ON_OFF, SMALL, MIC, SHOT] {
         let _ = unsafe { UnregisterHotKey(Some(window), id as i32) };
     }
 }
 
 fn register_hotkeys(window: Window, on: bool, config: &Config) {
     unregister_hotkeys(window.0);
-    let keys = [(ON_OFF, &config.on_off_key), (SMALL, &config.discord_key), (SAVE, &config.save_key), (RECORD, &config.record_key), (MIC, &config.mic_key)];
-    let count = if !on { 2 } else if config.mic { 5 } else { 4 };
+    let keys = [
+        (ON_OFF, &config.on_off_key),
+        (SMALL, &config.discord_key),
+        (SAVE, &config.save_key),
+        (RECORD, &config.record_key),
+        (SHOT, &config.shot_key),
+        (MIC, &config.mic_key),
+    ];
+    let count = if !on { 2 } else if config.mic { 6 } else { 5 };
     for (id, key) in keys.into_iter().take(count) {
         let modifiers = HOT_KEY_MODIFIERS(key.modifiers) | MOD_NOREPEAT;
         if unsafe { RegisterHotKey(Some(window.0), id as i32, modifiers, key.vk) }.is_err() {
@@ -537,6 +579,7 @@ fn command(window: HWND, id: usize) {
     // Opening a file can deliver other messages to this window, so APP must not be borrowed then.
     match id {
         SAVE => APP.with_borrow_mut(|a| a.as_mut().unwrap().save_replay()),
+        SHOT => APP.with_borrow_mut(|a| a.as_mut().unwrap().take_screenshot()),
         RECORD => APP.with_borrow_mut(|a| a.as_mut().unwrap().toggle_recording()),
         MIC => APP.with_borrow_mut(|a| a.as_mut().unwrap().toggle_mic()),
         FOLDER => {
@@ -685,6 +728,7 @@ fn run(on: bool, show_settings: bool, skip: u32) -> std::result::Result<(), Stri
             ],
             game: game::current().filter(|_| on && config.auto_on_off),
             skip,
+            problem: String::new(),
         };
         app.tray(NIM_ADD, None);
         APP.set(Some(app));
@@ -777,6 +821,17 @@ fn start() -> std::result::Result<(), String> {
         small::run(&config.output, config.own_volume, arguments.get(1).map(Into::into));
         return Ok(());
     }
+    if let [what, clip] = &arguments[..]
+        && what == "look"
+    {
+        trim::look(clip.as_ref());
+        return Ok(());
+    }
+    if arguments.first().is_some_and(|a| a == "trim") {
+        let config = config::load(&config::file(&app_folder()), false)?;
+        trim::run(&arguments[1..], config.own_volume);
+        return Ok(());
+    }
     let on = arguments.first().is_none_or(|a| a != "off");
     let skip = arguments.get(1).and_then(|a| a.parse().ok()).unwrap_or(0);
     let single = unsafe {
@@ -793,7 +848,7 @@ fn start() -> std::result::Result<(), String> {
             }
             return Err("Crust is already running. Right-click its icon near the clock to turn it on or off.".into());
         }
-        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
+        screens::be_sharp();
         // The folder picker only works on this kind of thread.
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         single

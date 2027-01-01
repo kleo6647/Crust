@@ -169,25 +169,25 @@ fn write_sound(writer: &IMFSinkWriter, track: u32, base: i64, p: &Packet) -> Res
     unsafe { writer.WriteSample(track, &sample((p.pts - base).max(0), duration, false, data)?) }
 }
 
-/// `<folder>\<kind> 2026-12-27 18-30-05.mp4`, with a number added if that name is taken.
-pub fn new_path(folder: &Path, kind: &str) -> std::io::Result<PathBuf> {
+/// `<folder>\<kind> 2026-12-27 18-30-05.<extension>`, with a number added if that name is taken.
+pub fn new_path(folder: &Path, kind: &str, extension: &str) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(folder)?;
     let t = unsafe { GetLocalTime() };
     let name = format!(
         "{kind} {}-{:02}-{:02} {:02}-{:02}-{:02}",
         t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
     );
-    let mut path = folder.join(format!("{name}.mp4"));
+    let mut path = folder.join(format!("{name}.{extension}"));
     let mut n = 2;
     while path.exists() {
-        path = folder.join(format!("{name} ({n}).mp4"));
+        path = folder.join(format!("{name} ({n}).{extension}"));
         n += 1;
     }
     Ok(path)
 }
 
 pub fn save_replay(folder: &Path, kind: &str, s: Snapshot) -> std::result::Result<PathBuf, String> {
-    let path = new_path(folder, kind).map_err(|e| e.to_string())?;
+    let path = new_path(folder, kind, "mp4").map_err(|e| e.to_string())?;
     let write = || -> Result<()> {
         let mut w = Mp4Writer::new(&path, &s.format, s.apart)?;
         let mut audio = s.audio.iter().peekable();
@@ -214,7 +214,7 @@ pub fn record(folder: &Path, kind: &str, events: Receiver<Event>) -> std::result
                 if let Some(w) = writer.take() {
                     w.finish().map_err(text)?;
                 }
-                let path = new_path(folder, kind).map_err(|e| e.to_string())?;
+                let path = new_path(folder, kind, "mp4").map_err(|e| e.to_string())?;
                 writer = Some(Mp4Writer::new(&path, &f, apart).map_err(text)?);
                 files.push(path);
             }

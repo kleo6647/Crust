@@ -19,7 +19,6 @@ use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenC
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::System::Ole::CF_HDROP;
 use windows::Win32::System::Threading::{BELOW_NORMAL_PRIORITY_CLASS, CreateMutexW, GetCurrentProcess, SetPriorityClass};
-use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_SYSTEM_AWARE, SetProcessDpiAwarenessContext};
 use windows::Win32::UI::Shell::DROPFILES;
 use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE};
 use windows::core::{HSTRING, Interface, Result, w};
@@ -42,7 +41,7 @@ pub fn run(folder: &Path, volume: u32, clip: Option<PathBuf>) {
             return;
         }
         let _ = SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
-        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
+        crate::screens::be_sharp();
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         single
     };
@@ -63,8 +62,8 @@ pub fn run(folder: &Path, volume: u32, clip: Option<PathBuf>) {
 }
 
 /// Every video in the folder and the folders of the games in it, with the time it was last written.
-fn videos(folder: &Path) -> Vec<(SystemTime, PathBuf)> {
-    fn look(folder: &Path, deeper: bool, found: &mut Vec<(SystemTime, PathBuf)>) {
+fn videos(folder: &Path) -> Vec<(SystemTime, PathBuf, u64)> {
+    fn look(folder: &Path, deeper: bool, found: &mut Vec<(SystemTime, PathBuf, u64)>) {
         for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
             let (path, Ok(info)) = (entry.path(), entry.metadata()) else { continue };
             if info.is_dir() {
@@ -72,7 +71,7 @@ fn videos(folder: &Path) -> Vec<(SystemTime, PathBuf)> {
                     look(&path, false, found);
                 }
             } else if let (true, Ok(time)) = (path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4")), info.modified()) {
-                found.push((time, path));
+                found.push((time, path, info.len()));
             }
         }
     }
@@ -86,18 +85,18 @@ pub fn copy_name(clip: &Path) -> PathBuf {
     clip.with_file_name(format!("{}{MARK}.mp4", clip.file_stem().unwrap_or_default().to_string_lossy()))
 }
 
-/// Newest first, without the copies.
-pub fn clips(folder: &Path) -> Vec<PathBuf> {
+/// Newest first with their size in bytes, without the copies.
+pub fn clips(folder: &Path) -> Vec<(PathBuf, u64)> {
     let mut found = videos(folder);
-    found.retain(|(_, path)| !path.file_stem().is_some_and(|n| n.to_string_lossy().contains(MARK)));
+    found.retain(|(_, path, _)| !path.file_stem().is_some_and(|n| n.to_string_lossy().contains(MARK)));
     found.sort();
-    found.into_iter().rev().map(|f| f.1).collect()
+    found.into_iter().rev().map(|f| (f.1, f.2)).collect()
 }
 
 /// Deletes copies that were not used for a day: Discord has its own by then. A copy stays if its clip is gone, because
 /// then it is all that is left, and that also leaves alone files that only happen to be named like a copy.
 pub fn clean_up(folder: &Path) {
-    for (time, path) in videos(folder) {
+    for (time, path, _) in videos(folder) {
         let name = path.file_stem().unwrap_or_default().to_string_lossy();
         let Some(clip) = name.strip_suffix(MARK).or_else(|| name.strip_suffix(PART)?.strip_suffix(MARK)) else { continue };
         if time.elapsed().is_ok_and(|age| age > KEEP) && path.with_file_name(format!("{clip}.mp4")).exists() {
@@ -111,13 +110,13 @@ fn newest(folder: &Path) -> Option<PathBuf> {
     let finished = |p: &PathBuf| std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ.0).open(p).is_ok();
     // A replay is saved within seconds. A recording that goes on is left out.
     for _ in 0..40 {
-        let first = clips(folder).into_iter().next()?;
+        let first = clips(folder).into_iter().next()?.0;
         if finished(&first) {
             return Some(first);
         }
         std::thread::sleep(Duration::from_millis(250));
     }
-    clips(folder).into_iter().find(finished)
+    clips(folder).into_iter().map(|c| c.0).find(finished)
 }
 
 fn copy_of(clip: &Path) -> std::result::Result<PathBuf, String> {
@@ -265,7 +264,7 @@ unsafe fn shrink_file(clip: &Path, copy: &Path, room: u64, how: How) -> Result<O
         };
         let (reading, writing) = (attributes()?, attributes()?);
         reading.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1)?;
-        let device = if how == How::Cpu { None } else { Some(video::create_device()?.0) };
+        let device = if how == How::Cpu { None } else { Some(video::create_device(None)?.0) };
         if let Some(device) = &device {
             let (mut token, mut manager) = (0, None);
             MFCreateDXGIDeviceManager(&mut token, &mut manager)?;

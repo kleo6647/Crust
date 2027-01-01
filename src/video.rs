@@ -1,10 +1,13 @@
 use crate::buffer::{SECOND, Shared, VideoFormat};
 use crate::config::Config;
 use crate::duplicate::{Duplicate, Next};
-use crate::encoder::{Encoder, Settings};
-use crate::{now, screens};
+use crate::game::Game;
+use crate::encoder::{DIRECT, Encoder, REUSE, Settings};
+use crate::shot::Shot;
+use crate::{game, now, screens};
 use std::cell::RefCell;
 use std::mem::ManuallyDrop;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use windows::Foundation::TimeSpan;
@@ -13,16 +16,24 @@ use windows::Graphics::SizeInt32;
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
-use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+use windows::Win32::Graphics::Dxgi::{IDXGIAdapter, IDXGIAdapter1, IDXGIDevice};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Threading::*;
 use windows::Win32::System::WinRT::Direct3D11::*;
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CMONITORS};
-use windows::core::{Interface, Result, factory};
+use windows::core::{Error, Interface, Result, factory};
+
+/// What to do with the next picture, when a screenshot is wanted. Runs on its own thread.
+pub static SHOT: Mutex<Option<Box<dyn FnOnce(Result<Shot>) + Send>>> = Mutex::new(None);
+
+/// Tells which step failed. Windows only says why, and "Access is denied" alone can be anything.
+fn step<T>(name: &str, result: Result<T>) -> Result<T> {
+    result.map_err(|e| Error::new(e.code(), format!("{name}: {}", e.message())))
+}
 
 pub fn run(shared: &Shared, config: &Config, stop: &AtomicBool, report: impl Fn(&str)) {
     unsafe {
@@ -32,6 +43,8 @@ pub fn run(shared: &Shared, config: &Config, stop: &AtomicBool, report: impl Fn(
     while !stop.load(Ordering::Relaxed) {
         // Ends normally when the display changes, then starts again with the new size.
         if let Err(e) = session(shared, config, stop) {
+            REUSE.store(false, Ordering::Relaxed);
+            DIRECT.store(false, Ordering::Relaxed);
             let text = format!("{} ({:#010x})", e.message(), e.code().0);
             if text != last_error {
                 report(&text);
@@ -51,18 +64,22 @@ fn screens_now(config: &Config) -> (HMONITOR, i32) {
 
 fn session(shared: &Shared, config: &Config, stop: &AtomicBool) -> Result<()> {
     unsafe {
-        let (device, context) = create_device()?;
         let screens_before = screens_now(config);
         let (monitor, screen) = screens::find(&config.monitor);
-        let mut source = Source::new(&device, &context, monitor, config)?;
-        let (screen_width, screen_height) = source.size();
-        // H.264 needs even sizes.
-        let (width, height) =
-            config.video_size.unwrap_or((screen_width & !1, screen_height & !1));
-        let (fps, bitrate) = (config.fps, config.bitrate_mbps * 1_000_000);
-
-        let mut converter = Converter::new(&device, &context, screen_width, screen_height, width, height, config.stretch)?;
-        let mut encoder = Encoder::new(&device, Settings { width, height, fps, bitrate, hevc: config.hevc })?;
+        let fps = config.fps;
+        let rates = (fps, screen);
+        // On the card of the monitor, or every picture has to travel from one card to the other. The first card is the one
+        // that Windows picks by itself. A card that can't encode, such as a USB screen adapter, is no help.
+        let other = screens::card(monitor).filter(|c| c.0 > 0);
+        let on_other = other.and_then(|c| Parts::open(Some(&c.1), monitor, config, rates).ok()).filter(|p| p.encoder.is_chip());
+        if on_other.is_some() {
+            log_aside("Recording on the graphics card that the monitor is connected to.".into());
+        }
+        let parts = match on_other {
+            Some(p) => p,
+            None => Parts::open(None, monitor, config, rates)?,
+        };
+        let Parts { device, context, mut source, mut converter, mut encoder, size: (width, height) } = parts;
         let (encoder_hevc, bitrate) = (encoder.hevc, encoder.bitrate);
 
         let timer = Timer::new()?;
@@ -71,7 +88,10 @@ fn session(shared: &Shared, config: &Config, stop: &AtomicBool) -> Result<()> {
         let mut have_format = false;
         // Stays set while the encoder is too busy to take it.
         let mut is_new = false;
-        let (mut new, mut late, mut refused) = (0, 0, 0);
+        let (mut new, mut late, mut refused, mut spared) = (0, 0, 0, 0);
+        // The frame of the newest picture, and the newest frame in the video.
+        let (mut moved, mut sent) = (0, 0);
+        let mut other_way = OtherWay::default();
         let _ = SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS);
         let mut help = Help::default();
 
@@ -86,10 +106,10 @@ fn session(shared: &Shared, config: &Config, stop: &AtomicBool) -> Result<()> {
             if minute {
                 // Tells where a choppy video comes from: few new pictures in a moving game mean that the game itself was slow.
                 log_aside(format!(
-                    "Last minute at {fps} FPS on a {screen} Hz screen: {} new pictures a second, {late} frames skipped because Crust ran late, {refused} because the encoder was busy",
+                    "Last minute at {fps} FPS on a {screen} Hz screen: {} new pictures a second, {late} frames skipped because Crust ran late, {refused} because the encoder was busy, {spared} repeats left out",
                     new / 60
                 ));
-                (new, late, refused) = (0, 0, 0);
+                (new, late, refused, spared) = (0, 0, 0, 0);
             }
             let pts = start + frame * SECOND / fps as i64;
             timer.wait_until(pts)?;
@@ -98,9 +118,17 @@ fn session(shared: &Shared, config: &Config, stop: &AtomicBool) -> Result<()> {
                 Next::New => {
                     new += 1;
                     is_new = true;
+                    moved = frame;
                 }
                 Next::Same => {}
                 Next::Changed => return Ok(()),
+            }
+
+            if converter.input.is_some()
+                && let Some(done) = SHOT.lock().unwrap().take()
+            {
+                let shot = converter.picture().and_then(|p| Shot::take(&device, &p));
+                std::thread::spawn(move || done(shot));
             }
 
             encoder.poll(|p| {
@@ -117,14 +145,19 @@ fn session(shared: &Shared, config: &Config, stop: &AtomicBool) -> Result<()> {
             })?;
 
             // A still screen is encoded again, so the video keeps a constant frame rate for editors.
-            if converter.input.is_some() {
+            // Not on a PC that is too busy: the same picture again would take the place of a new one.
+            if converter.input.is_some() && !is_new && help.is_busy() && frame - sent < fps as i64 / 15 {
+                spared += 1;
+            } else if converter.input.is_some() {
                 // Windows hands over a picture taken right after the previous one was collected.
                 let taken = encoder.encode(&converter, is_new, pts - SECOND / fps as i64)?;
-                is_new &= !taken;
+                if taken {
+                    (is_new, sent) = (false, frame);
+                }
                 refused += !taken as i64;
                 help.lost += !taken as i64;
             }
-            if encoder.is_chip() && help.is_needed(fps) {
+            if help.is_needed(fps) && encoder.is_chip() {
                 let _ = SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
                 log_aside("The PC is too busy to record every frame, so Crust now runs before other programs.".into());
             }
@@ -134,10 +167,66 @@ fn session(shared: &Shared, config: &Config, stop: &AtomicBool) -> Result<()> {
                 if screens_now(config) != screens_before {
                     return Ok(());
                 }
+                let still = frame - moved > 3 * fps as i64;
+                if let Some(older) = other_way.next(still, game::current()) {
+                    match source.switch(older, &device, &context, monitor, config, rates) {
+                        Ok(true) => {}
+                        Ok(false) => return Ok(()),
+                        Err(e) => log_aside(format!("Other screen capture: {}", e.message())),
+                    }
+                }
             }
         }
         Ok(())
     }
+}
+
+/// Some old fullscreen games are only seen by the older capture. When the picture stands still in a game that way is
+/// used, until the user leaves the game. Also for OpenGL games: in fullscreen the newer one takes the mouse off the
+/// monitor, even when it leaves it out of the video. The older one costs the graphics card a little more. The replay goes
+/// on meanwhile.
+#[derive(Default)]
+struct OtherWay {
+    used: bool,
+}
+
+impl OtherWay {
+    /// Whether to change to the older way (true) or back (false).
+    fn next(&mut self, still: bool, game: Option<Game>) -> Option<bool> {
+        let change = if self.used { game.is_none() } else { game.is_some_and(|g| still || g.may_be_opengl()) };
+        self.used ^= change;
+        change.then_some(self.used)
+    }
+}
+
+/// Everything a recording needs, on one graphics card.
+struct Parts {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    source: Source,
+    converter: Converter,
+    encoder: Encoder,
+    /// Of the video.
+    size: (u32, u32),
+}
+
+impl Parts {
+    fn open(card: Option<&IDXGIAdapter1>, monitor: HMONITOR, config: &Config, rates: (u32, i32)) -> Result<Self> {
+        let (device, context) = step("Graphics card", create_device(card))?;
+        let source = step("Screen", Source::new(&device, &context, monitor, config, rates))?;
+        let (screen_width, screen_height) = source.size();
+        let (width, height) = config.video_size.unwrap_or(own_size(screen_width, screen_height));
+        let converter = step("Picture", Converter::new(&device, &context, screen_width, screen_height, width, height, config.stretch))?;
+        let settings = Settings { width, height, fps: rates.0, bitrate: config.bitrate_mbps * 1_000_000, hevc: config.hevc };
+        let encoder = step("Video encoder", Encoder::new(&device, settings))?;
+        Ok(Parts { device, context, source, converter, encoder, size: (width, height) })
+    }
+}
+
+/// The screen's own size for a video. H.264 needs even sides, and graphics card encoders stop at 4096.
+fn own_size(width: u32, height: u32) -> (u32, u32) {
+    let longest = width.max(height).max(4096);
+    (width * 4096 / longest & !1, height * 4096 / longest & !1)
 }
 
 /// Logs without waiting for the disk: on a USB hard disk one line stopped the video for a quarter of a second.
@@ -152,17 +241,26 @@ struct Help {
     frames: i64,
     lost: i64,
     given: bool,
+    /// For how many more times 5 seconds the PC counts as too busy.
+    busy: u32,
 }
 
 impl Help {
     /// True once, after 5 seconds in which one frame in ten was lost.
     fn is_needed(&mut self, fps: u32) -> bool {
-        if self.given || self.frames < 5 * fps as i64 {
+        if self.frames < 5 * fps as i64 {
             return false;
         }
-        self.given = self.lost * 10 >= self.frames;
+        let much = self.lost * 10 >= self.frames;
         (self.frames, self.lost) = (0, 0);
-        self.given
+        self.busy = if much { 12 } else { self.busy.saturating_sub(1) };
+        let first = much && !self.given;
+        self.given |= much;
+        first
+    }
+
+    fn is_busy(&self) -> bool {
+        self.busy > 0
     }
 }
 
@@ -173,19 +271,42 @@ enum Source {
 }
 
 impl Source {
-    fn new(device: &ID3D11Device, context: &ID3D11DeviceContext, monitor: HMONITOR, config: &Config) -> Result<Self> {
-        let newer = Newer::new(device, monitor, config);
+    /// `rates` are the frame rate and the refresh rate.
+    fn new(device: &ID3D11Device, context: &ID3D11DeviceContext, monitor: HMONITOR, config: &Config, rates: (u32, i32)) -> Result<Self> {
+        let newer = Newer::new(device, monitor, config, rates);
         // The newer way costs a little less and knows every screen, so the older one is only for a border that can't
         // be hidden, or when Windows refuses.
-        if !newer.as_ref().is_ok_and(|n| n.no_border) {
-            match Duplicate::new(device, context, monitor, config.mouse) {
-                Ok(d) => return Ok(Source::Older(d)),
-                Err(e) => log_aside(format!("Older screen capture: {}", e.message())),
-            }
+        let newer = match newer {
+            Ok(n) if n.no_border => match n.capture.StartCapture() {
+                Ok(()) => return Ok(Source::Newer(n)),
+                Err(e) => Err(e),
+            },
+            other => other,
+        };
+        if let Err(e) = &newer {
+            log_aside(format!("Newer screen capture: {} ({:#010x})", e.message(), e.code().0));
+        }
+        match Duplicate::new(device, context, monitor, config.mouse) {
+            Ok(d) => return Ok(Source::Older(d)),
+            Err(e) => log_aside(format!("Older screen capture: {} ({:#010x})", e.message(), e.code().0)),
         }
         let newer = newer?;
         newer.capture.StartCapture()?;
         Ok(Source::Newer(newer))
+    }
+
+    /// Goes on with the other way. False when the screen has another size there, which needs a new start.
+    fn switch(&mut self, older: bool, device: &ID3D11Device, context: &ID3D11DeviceContext, monitor: HMONITOR, config: &Config, rates: (u32, i32)) -> Result<bool> {
+        if older == matches!(self, Source::Older(_)) {
+            return Ok(true);
+        }
+        let other = if older { Source::Older(Duplicate::new(device, context, monitor, config.mouse)?) } else { Source::new(device, context, monitor, config, rates)? };
+        let same = other.size() == self.size();
+        if same {
+            log_aside(format!("Capturing the {} way now, because of a game.", if older { "older" } else { "newer" }));
+            *self = other;
+        }
+        Ok(same)
     }
 
     fn size(&self) -> (u32, u32) {
@@ -215,23 +336,26 @@ struct Newer {
     capture: GraphicsCaptureSession,
     size: SizeInt32,
     no_border: bool,
-    /// Kept until the next one arrives. It fills one of the two buffers, so Windows copies the screen
+    /// Kept until the next one arrives. It fills one of the buffers, so Windows copies the screen
     /// once per video frame instead of twice, which leaves more of the GPU to the game.
     picture: Option<Direct3D11CaptureFrame>,
 }
 
 impl Newer {
-    fn new(device: &ID3D11Device, monitor: HMONITOR, config: &Config) -> Result<Self> {
+    fn new(device: &ID3D11Device, monitor: HMONITOR, config: &Config, (fps, hz): (u32, i32)) -> Result<Self> {
         unsafe {
             let item: GraphicsCaptureItem =
                 factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?.CreateForMonitor(monitor)?;
             let size = item.Size()?;
             let winrt: IDirect3DDevice =
                 CreateDirect3D11DeviceFromDXGIDevice(&device.cast::<IDXGIDevice>()?)?.cast()?;
+            // One is always taken, see `picture`. When every refresh of the screen is wanted, the next can come before the
+            // free one is emptied, and a fifth of the pictures got lost.
+            let buffers = if fps as i32 >= hz { 3 } else { 2 };
             let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
                 &winrt,
                 DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                2,
+                buffers,
                 size,
             )?;
             let capture = pool.CreateCaptureSession(&item)?;
@@ -239,8 +363,8 @@ impl Newer {
             let no_border = capture.SetIsBorderRequired(false).is_ok();
             // Windows waits 16.7 ms between pictures unless asked, rounded up to a whole refresh of the screen: at
             // 144 Hz that is 48 a second. Half a frame never skips one, and costs nothing, because only one buffer
-            // is free per video frame. Older versions can't be asked.
-            let _ = capture.SetMinUpdateInterval(TimeSpan { duration: SECOND / config.fps as i64 / 2 });
+            // is free per video frame, or there is only one picture for it. Older versions can't be asked.
+            let _ = capture.SetMinUpdateInterval(TimeSpan { duration: SECOND / fps as i64 / 2 });
             if !config.mouse {
                 capture.SetIsCursorCaptureEnabled(false)?;
             }
@@ -273,12 +397,14 @@ impl Drop for Newer {
     }
 }
 
-pub fn create_device() -> Result<(ID3D11Device, ID3D11DeviceContext)> {
+/// On a certain graphics card, or the one Windows picks.
+pub fn create_device(card: Option<&IDXGIAdapter1>) -> Result<(ID3D11Device, ID3D11DeviceContext)> {
     unsafe {
+        let card: Option<IDXGIAdapter> = card.map(|c| c.cast()).transpose()?;
         let (mut device, mut context) = (None, None);
         D3D11CreateDevice(
-            None,
-            D3D_DRIVER_TYPE_HARDWARE,
+            card.as_ref(),
+            if card.is_some() { D3D_DRIVER_TYPE_UNKNOWN } else { D3D_DRIVER_TYPE_HARDWARE },
             HMODULE::default(),
             // The driver's helper thread costs more CPU than this little work is worth.
             D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS
@@ -352,6 +478,12 @@ impl Converter {
             context.VideoProcessorSetOutputColorSpace1(&processor, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709);
             Ok(Converter { context, device: video, list, processor, input: None, inputs: Vec::new(), outputs: RefCell::default() })
         }
+    }
+
+    /// The newest picture of the screen.
+    fn picture(&self) -> Result<ID3D11Texture2D> {
+        let view = self.input.as_ref().ok_or_else(|| Error::from(E_POINTER))?;
+        unsafe { view.GetResource()?.cast() }
     }
 
     fn set_input(&mut self, texture: &ID3D11Texture2D) -> Result<()> {
@@ -472,6 +604,12 @@ impl Drop for Timer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_card_of_the_monitor_can_be_used() {
+        let Some((first, card, _)) = screens::card(screens::main()) else { return };
+        assert!(create_device(Some(&card)).is_ok(), "card {first}");
+    }
     use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_FULL, MFShutdown, MFStartup};
     use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 
@@ -483,9 +621,11 @@ mod tests {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             for round in 0..60 {
+                // Both ways to an NVIDIA chip.
+                DIRECT.store(round % 4 < 2, Ordering::Relaxed);
                 MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap();
                 {
-                    let (device, context) = create_device().unwrap();
+                    let (device, context) = create_device(None).unwrap();
                     let mut converter = Converter::new(&device, &context, 1280, 720, 1920, 1080, true).unwrap();
                     let desc = D3D11_TEXTURE2D_DESC {
                         Width: 1280,
@@ -523,7 +663,7 @@ mod tests {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap();
             for hevc in [false, true] {
-                let (device, context) = create_device().unwrap();
+                let (device, context) = create_device(None).unwrap();
                 let mut converter = Converter::new(&device, &context, SIZE.0, SIZE.1, SIZE.0, SIZE.1, true).unwrap();
                 let desc = D3D11_TEXTURE2D_DESC {
                     Width: SIZE.0,
@@ -586,6 +726,30 @@ mod tests {
         assert!(!five_seconds(29), "every 5 seconds count alone");
         assert!(five_seconds(30));
         assert!(!five_seconds(300), "only once");
+        assert!(help.is_busy());
+        for _ in 0..12 {
+            help.frames += 300;
+            help.is_needed(60);
+        }
+        assert!(!help.is_busy(), "after a calm minute");
+    }
+
+    #[test]
+    fn the_older_way_is_only_for_games_that_stand_still() {
+        let mut way = OtherWay::default();
+        let game = Some(Game::of(0));
+        assert_eq!(way.next(false, game), None);
+        assert_eq!(way.next(true, None), None, "a still desktop");
+        assert_eq!(way.next(true, game), Some(true));
+        assert_eq!(way.next(true, game), None, "stays during the game");
+        assert_eq!(way.next(false, None), Some(false));
+    }
+
+    #[test]
+    fn very_wide_screens_fit_the_encoder() {
+        assert_eq!(own_size(1367, 768), (1366, 768));
+        assert_eq!(own_size(3440, 1440), (3440, 1440));
+        assert_eq!(own_size(5120, 1440), (4096, 1152));
     }
 
     #[test]

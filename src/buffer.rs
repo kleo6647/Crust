@@ -141,6 +141,10 @@ impl Buffer {
         }
     }
 
+    pub fn has_video(&self) -> bool {
+        !self.video.is_empty()
+    }
+
     pub fn snapshot(&self) -> Option<Snapshot> {
         if self.video.is_empty() {
             return None;
