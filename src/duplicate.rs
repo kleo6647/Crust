@@ -36,6 +36,8 @@ pub struct Duplicate {
     tries: u32,
     /// Why Windows didn't give the screen back the last time.
     refused: Option<Error>,
+    /// How many times in a row a picture failed with an invalid call.
+    invalid: u32,
     pub width: u32,
     pub height: u32,
     /// The screen with the mouse on it.
@@ -75,6 +77,7 @@ impl Duplicate {
                 source: Some(source),
                 tries: 0,
                 refused: None,
+                invalid: 0,
                 width,
                 height,
                 picture,
@@ -87,6 +90,24 @@ impl Duplicate {
 
     /// Never waits. Lost access is normal: a game went fullscreen, or the PC was locked. The last picture stays until it is back.
     pub fn next(&mut self) -> Result<Next> {
+        match self.look() {
+            // Seen once on Windows 10 around a change of the screen mode. Asking for the screen again is enough, but not forever.
+            Err(e) if e.code() == DXGI_ERROR_INVALID_CALL && self.invalid < 5 => {
+                self.invalid += 1;
+                (self.source, self.tries) = (None, 0);
+                Ok(Next::Same)
+            }
+            Ok(next) => {
+                if self.source.is_some() && !matches!(next, Next::Same) {
+                    self.invalid = 0;
+                }
+                Ok(next)
+            }
+            e => e,
+        }
+    }
+
+    fn look(&mut self) -> Result<Next> {
         unsafe {
             let Some(source) = self.source.clone() else {
                 // About four times a second.
