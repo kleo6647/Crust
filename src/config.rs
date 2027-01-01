@@ -15,7 +15,7 @@ pub struct Config {
     pub replay_seconds: u32,
     pub bitrate_mbps: u32,
     pub fps: u32,
-    /// The id of the monitor to record, from `screens`. Empty is the main one.
+    /// The id of the monitor to record, from `screens`, or what `chosen` reads. Empty is the main one.
     pub monitor: String,
     /// None keeps the screen's own size.
     pub video_size: Option<(u32, u32)>,
@@ -87,6 +87,16 @@ impl Config {
 /// Instead of the id of a monitor: the one the game is on, or only the window of the game.
 pub const ACTIVE: &str = "active";
 pub const GAME: &str = "game";
+
+/// The file and the name of the only game to record, from a monitor like "game:cs2/Counter-Strike 2".
+pub fn chosen(monitor: &str) -> Option<(&str, &str)> {
+    monitor.strip_prefix("game:")?.split_once('/')
+}
+
+/// Whether only the window of a game is recorded, and not its monitor.
+pub fn only_window(monitor: &str) -> bool {
+    monitor == GAME || chosen(monitor).is_some()
+}
 
 /// How the game and the microphone are also kept apart, for editing.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]

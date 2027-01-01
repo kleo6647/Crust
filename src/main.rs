@@ -216,7 +216,7 @@ impl App {
 
     /// The game being played, also while the user is briefly in another window.
     fn playing(&self) -> Option<Game> {
-        game::current().or(self.game.filter(Game::is_running))
+        game::recorded().or(self.game.filter(Game::is_running))
     }
 
     /// The folder and the start of the name for a new file: sorted by game when there is one.
@@ -616,7 +616,7 @@ extern "system" fn in_front(_: HWINEVENTHOOK, _: u32, _: HWND, _: i32, _: i32, _
 
 /// Turns on when a game is in front, and off after it closed, if that was chosen. Runs every few seconds.
 fn watch(window: HWND) {
-    let found = game::current();
+    let found = game::recorded();
     let switch = APP.with_borrow_mut(|a| {
         let Some(a) = a else { return false };
         let (playing, recording) = (found.or(a.game.filter(Game::is_running)), a.recording);
@@ -788,6 +788,7 @@ fn run(on: bool, show_settings: bool, skip: u32) -> std::result::Result<(), Stri
             config::bring(&before, &file);
         }
         let config = config::load(&file, on && has_no_chip())?;
+        game::choose(config::chosen(&config.monitor).map_or("", |c| c.0));
         remember_folder();
         set_autostart(config.autostart, config.autostart_on);
         audio::MUTED.store(config.mic_muted, Ordering::Relaxed);
@@ -836,7 +837,7 @@ fn run(on: bool, show_settings: bool, skip: u32) -> std::result::Result<(), Stri
                 load_icon(ICON_ON, tray_size).map_err(text)?,
                 load_icon(ICON_OFF, tray_size).map_err(text)?,
             ],
-            game: game::current().filter(|_| on && config.auto_on_off),
+            game: game::recorded().filter(|_| on && config.auto_on_off),
             skip,
             status: (on && config.discord_status && !status::APP.is_empty()).then(status::Status::new),
             problem: String::new(),

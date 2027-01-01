@@ -1,5 +1,5 @@
 use crate::buffer::{SECOND, Shared, VideoFormat};
-use crate::config::{ACTIVE, Config, GAME};
+use crate::config::{ACTIVE, Config, only_window};
 use crate::duplicate::{Duplicate, Next};
 use crate::game::Game;
 use crate::encoder::{DIRECT, Encoder, REUSE, Settings};
@@ -60,13 +60,13 @@ pub fn run(shared: &Shared, config: &Config, stop: &AtomicBool, report: impl Fn(
 
 /// The monitor that the game in front is on, or the last one while it runs. Otherwise the main one.
 fn monitor_of(played: &mut Option<Game>) -> HMONITOR {
-    *played = game::current().or(played.filter(Game::is_running));
+    *played = game::recorded().or(played.filter(Game::is_running));
     played.map(|g| g.monitor()).filter(|m| !m.is_invalid()).unwrap_or_else(screens::main)
 }
 
 /// Changes when another monitor should be recorded. Cheap enough to ask every second.
 fn screens_now(config: &Config, played: &mut Option<Game>) -> (HMONITOR, i32) {
-    if [ACTIVE, GAME].contains(&config.monitor.as_str()) {
+    if config.monitor == ACTIVE || only_window(&config.monitor) {
         return (monitor_of(played), 0);
     }
     // Only a chosen monitor can come back when one is plugged in.
@@ -77,14 +77,14 @@ fn screens_now(config: &Config, played: &mut Option<Game>) -> (HMONITOR, i32) {
 fn session(shared: &Shared, config: &Config, stop: &AtomicBool, played: &mut Option<Game>) -> Result<()> {
     unsafe {
         // Only the window of the game is wanted, so nothing is recorded before there is one.
-        while config.monitor == GAME && game::current().is_none() {
+        while only_window(&config.monitor) && game::recorded().is_none() {
             if stop.load(Ordering::Relaxed) {
                 return Ok(());
             }
             std::thread::sleep(Duration::from_millis(250));
         }
         let screens_before = screens_now(config, played);
-        let window = played.filter(|_| config.monitor == GAME).map(|g| g.window());
+        let window = played.filter(|_| only_window(&config.monitor)).map(|g| g.window());
         let (monitor, screen) = if screens_before.1 == 0 && !config.monitor.is_empty() { (screens_before.0, screens::rate(screens_before.0)) } else { screens::find(&config.monitor) };
         let fps = config.fps;
         let rates = (fps, screen);
