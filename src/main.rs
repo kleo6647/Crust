@@ -17,6 +17,7 @@ mod report;
 mod scale;
 mod screens;
 mod settings;
+mod share;
 mod shot;
 mod small;
 mod sound;
@@ -816,6 +817,13 @@ fn run(on: bool, show_settings: bool, skip: u32) -> std::result::Result<(), Stri
 
 fn start() -> std::result::Result<(), String> {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
+    if let [what, clip] = &arguments[..]
+        && what == "share"
+    {
+        let config = config::load(&config::file(&app_folder()), false)?;
+        share::run(clip.as_ref(), &config);
+        return Ok(());
+    }
     if arguments.first().is_some_and(|a| a == "small") {
         let config = config::load(&config::file(&app_folder()), false)?;
         small::run(&config.output, config.own_volume, arguments.get(1).map(Into::into));

@@ -79,7 +79,7 @@ const PAGES: [(&str, &[Group]); 6] = [
     ("Clips", &[]),
     ("Audio", &[("PC", &[84, 124, 164, 226]), ("Microphone", &[260, 300, 362, 402, 442]), ("Crust", &[476, 538])]),
     ("Hotkeys", &[("Clips", &[84, 124, 164, 204, 244]), ("On and off", &[278, 318, 358])]),
-    ("Settings", &[("Start", &[84, 124, 164]), ("Files", &[198, 238, 278]), ("Performance", &[312, 352]), ("Update", &[386, 426])]),
+    ("Settings", &[("Start", &[84, 124, 164]), ("Files", &[198, 238, 278]), ("Performance", &[312, 352]), ("Update", &[386, 426]), ("Temporary sharing", &[460, 500])]),
     ("Help", &[("Found a problem?", &[84, 124, 164]), ("Support", &[198, 238])]),
 ];
 const RECORDING: usize = 0;
@@ -154,6 +154,7 @@ enum Item {
     Auto,
     Browse,
     DesktopFolder,
+    Sharing,
     Storage,
     /// Closes other recorders.
     Recorders,
@@ -169,6 +170,8 @@ enum Item {
     Play(usize),
     /// Copies it for Discord.
     ForDiscord(usize),
+    /// Uploads this clip for 24 hours, or copies its unexpired link again.
+    Share(usize),
     /// Asks first, then deletes it for good, not to the Recycle Bin.
     Delete(usize),
     /// Deletes only the Discord copy of a clip.
@@ -190,7 +193,7 @@ enum Item {
 use Item::*;
 
 /// Every control, its page and its clickable area (left, top, right, bottom), in Tab order.
-const ITEMS: [(Item, usize, [i32; 4]); 46] = [
+const ITEMS: [(Item, usize, [i32; 4]); 47] = [
     (Page(RECORDING), ALL, [10, 64, 158, 100]),
     (Page(CLIPS), ALL, [10, 102, 158, 138]),
     (Page(SOUND), ALL, [10, 140, 158, 176]),
@@ -227,6 +230,7 @@ const ITEMS: [(Item, usize, [i32; 4]); 46] = [
     (DesktopFolder, APP, [550, 244, 586, 272]),
     (Recorders, APP, [446, 318, 586, 346]),
     (Update, APP, [446, 392, 586, 420]),
+    (Sharing, APP, [550, 466, 586, 494]),
     (Report, HELP, [446, 90, 586, 118]),
     (Log, HELP, [446, 130, 586, 158]),
     (Donate, HELP, [446, 204, 586, 232]),
@@ -253,6 +257,7 @@ fn about(item: Item) -> Option<&'static str> {
         Mouse => "Shows the mouse in your clips. Turn it off if the mouse disappears in an old game.",
         PcVolume => "How loud the game and other apps are in your clips. What you hear stays the same.",
         DesktopFolder => "Puts clips made without a game in a folder named Desktop, instead of loose between your game folders.",
+        Sharing => "Enables the upload button on each clip. Only clips you choose are sent to Litterbox, with a requested expiry of 24 hours. Anyone with the link can view them. Save this setting first. Turning it off stops new uploads.",
         PcSound => "Game only leaves Discord and music out of your clips while a game is open. Off records just your microphone, if that is on. You still hear everything yourself.",
         Mic => "Adds your voice to your clips.",
         PcDevice => "The speakers or headset whose sound is recorded. With Game only, it doesn't matter while a game is open.",
@@ -312,10 +317,11 @@ impl Layout {
                 _ => [r - 184, t + 82, r - 108, t + 114],
             };
         }
-        if let Play(n) | ForDiscord(n) | Delete(n) | DeleteCopy(n) | Trim(n) = item {
+        if let Play(n) | ForDiscord(n) | Share(n) | Delete(n) | DeleteCopy(n) | Trim(n) = item {
             let [l, t, r, b] = self.card(n);
             let icons = b - CAPTION + 9;
             return match item {
+                Share(_) => [r - 34, t + 6, r - 6, t + 34],
                 Delete(_) => [r - 26, icons, r, icons + 28],
                 ForDiscord(_) => [r - 54, icons, r - 28, icons + 28],
                 Trim(_) => [r - 82, icons, r - 56, icons + 28],
@@ -453,6 +459,7 @@ impl Draft {
             Hevc => c.hevc = !c.hevc,
             Mouse => c.mouse = !c.mouse,
             DesktopFolder => c.desktop_folder = !c.desktop_folder,
+            Sharing => c.sharing = !c.sharing,
             Storage => c.drive = up,
             PcSound => {
                 let at = next(&[0, 1, 2], pc_sound(c), up);
@@ -1264,6 +1271,12 @@ impl Painter<'_> {
             }
             let below = b - CAPTION;
             self.picture(path, [l, t, r, below]);
+            let sharing = self.form.original.borrow().sharing;
+            let share = sharing && self.hover(Share(n));
+            if sharing {
+                self.round(self.at.area(Share(n)), 6, SIDE, true);
+                self.clip_icon(Share(n), if share { ACCENT } else { WHITE });
+            }
             if let Some(bytes) = self.form.clip_sizes.borrow().get(n) {
                 let text = file_size(*bytes);
                 let area = [r - 14 - 7 * text.len() as i32, below - 24, r - 6, below - 6];
@@ -1284,6 +1297,8 @@ impl Painter<'_> {
             let (has_copy, delete_copy) = (self.form.copies.borrow().get(n) == Some(&true), self.hover(DeleteCopy(n)));
             let (small, rgb) = match () {
                 _ if asking => ("Delete forever?", ERROR),
+                _ if share && crate::share::has_link(path) => ("Copy link", ACCENT),
+                _ if share => ("Upload for 24h", ACCENT),
                 _ if cut => ("Trim", ACCENT),
                 _ if delete => ("Delete", ERROR),
                 _ if delete_copy => ("Delete copy", ERROR),
@@ -1364,6 +1379,11 @@ impl Painter<'_> {
                 GdipDrawLines(self.graphics, pen, points.as_ptr(), points.len() as i32);
             };
             match item {
+                Share(_) => {
+                    lines(&[(12.0, 16.0), (12.0, 3.5)]);
+                    lines(&[(7.0, 8.5), (12.0, 3.5), (17.0, 8.5)]);
+                    lines(&[(4.0, 14.0), (4.0, 20.0), (20.0, 20.0), (20.0, 14.0)]);
+                }
                 // Scissors.
                 Trim(_) => {
                     for y in [6.8, 17.2] {
@@ -1568,6 +1588,9 @@ impl Painter<'_> {
                 self.switch(Startup, "Start with Windows", true, draft.config.autostart);
                 self.switch(Auto, "Turn on and off with games", true, draft.config.auto_on_off);
                 self.update();
+                self.switch(Sharing, "Enable clip uploads", true, draft.config.sharing);
+                self.text("Choose a clip's upload button on the Clips page. Free Litterbox hosting, up to 1 GB, for 24 hours. Anyone with the link can view it.", [LEFT + 2, 508, right, 566], SMALL, DIM, DT_WORDBREAK);
+                self.text("Local clips stay on your PC. Uploads are always manual.", [LEFT + 2, 574, right, 608], SMALL, DIM, DT_WORDBREAK);
             }
             HELP => {
                 self.link(Report, "Report a bug", "Open GitHub");
@@ -1666,6 +1689,9 @@ impl Form {
         if page == CLIPS {
             for n in 0..self.clips.borrow().len() {
                 items.extend([Play(n), Trim(n), ForDiscord(n), Delete(n)].map(|i| (i, at.area(i))));
+                if self.original.borrow().sharing {
+                    items.push((Share(n), at.area(Share(n))));
+                }
                 if self.copies.borrow().get(n) == Some(&true) {
                     items.push((DeleteCopy(n), at.area(DeleteCopy(n))));
                 }
@@ -1683,7 +1709,7 @@ impl Form {
         let clips = HEADER_HEIGHT..self.layout().bottom();
         // The last one, because the icons are on top of their card.
         self.items().into_iter().rfind(|(i, [l, t, r, b])| {
-            (*l..*r).contains(&x) && (*t..*b).contains(&y) && (!matches!(i, Play(_) | Trim(_) | ForDiscord(_) | Delete(_) | DeleteCopy(_)) || clips.contains(&y))
+            (*l..*r).contains(&x) && (*t..*b).contains(&y) && (!matches!(i, Play(_) | Trim(_) | Share(_) | ForDiscord(_) | Delete(_) | DeleteCopy(_)) || clips.contains(&y))
         })
     }
 
@@ -2115,7 +2141,7 @@ impl Form {
             Delete(n) if deleting == Some(n) => {
                 let clip = self.clips.borrow()[n].clone();
                 let [game, microphone] = crate::mp4::part_names(&clip);
-                let files = [clip.clone(), crate::small::copy_name(&clip), game, microphone];
+                let files = [clip.clone(), crate::small::copy_name(&clip), game, microphone, crate::share::link_file(&clip)];
                 *self.error.borrow_mut() = delete(&files).err().unwrap_or_default();
                 self.look_for_clips();
                 self.focus.set(None);
@@ -2193,6 +2219,10 @@ impl Form {
                     *self.error.borrow_mut() = e;
                 }
             }
+            Share(n) if self.original.borrow().sharing => {
+                let clip = self.clips.borrow()[n].display().to_string();
+                *self.error.borrow_mut() = crate::start_again(&["share", &clip]).err().unwrap_or_default();
+            }
             Folder => {
                 let folder = self.original.borrow().output.clone();
                 let _ = std::fs::create_dir_all(&folder);
@@ -2257,7 +2287,7 @@ impl Form {
                 };
                 self.focus.set(Some(items[at]));
                 self.keyboard.set(true);
-                if let item @ (Play(_) | Trim(_) | ForDiscord(_) | Delete(_) | DeleteCopy(_)) = items[at] {
+                if let item @ (Play(_) | Trim(_) | Share(_) | ForDiscord(_) | Delete(_) | DeleteCopy(_)) = items[at] {
                     // Scrolls to it.
                     let layout = self.layout();
                     let [_, t, _, b] = layout.area(item);
@@ -2268,7 +2298,7 @@ impl Form {
             (VK_LEFT | VK_RIGHT, Some(item @ (Length | Quality | Monitor | Resolution | Rate | Bitrate | MicVolume | PcVolume | OwnVolume | MicDevice | PcDevice | Storage | PcSound))) => {
                 self.draft.borrow_mut().step(item, vk == VK_RIGHT)
             }
-            (VK_SPACE | VK_RETURN, Some(item @ (Page(_) | Quality | Resolution | Storage | PcSound | Rate | Monitor | MicDevice | PcDevice | Stretch | Hevc | Mouse | Mic | MicFile | DesktopFolder | Startup | Auto | SaveKey | RecordKey | OnOffKey | DiscordKey | MicKey | ShotKey | Browse | Recorders | Update | Report | Log | Donate | Play(_) | Trim(_) | TrimSave | TrimBack | ForDiscord(_) | Delete(_) | DeleteCopy(_) | Folder | Games | Cancel | Minimize | Maximize | Close | Save))) => {
+            (VK_SPACE | VK_RETURN, Some(item @ (Page(_) | Quality | Resolution | Storage | PcSound | Rate | Monitor | MicDevice | PcDevice | Stretch | Hevc | Mouse | Mic | MicFile | DesktopFolder | Sharing | Startup | Auto | SaveKey | RecordKey | OnOffKey | DiscordKey | MicKey | ShotKey | Browse | Recorders | Update | Report | Log | Donate | Play(_) | Trim(_) | TrimSave | TrimBack | Share(_) | ForDiscord(_) | Delete(_) | DeleteCopy(_) | Folder | Games | Cancel | Minimize | Maximize | Close | Save))) => {
                 return self.press(item);
             }
             (VK_RETURN, _) if self.trim.borrow().is_none() => return self.save(),
@@ -2642,6 +2672,7 @@ mod tests {
             auto_on_off: false,
             output: "X:\\clips".into(),
             desktop_folder: false,
+            sharing: false,
             window_size: (620, 684),
         })
     }
@@ -2830,7 +2861,7 @@ mod tests {
             let at = Layout { width, height, ..NORMAL };
             let mut items: Vec<_> = ITEMS.iter().map(|(i, p, _)| (*i, *p, at.area(*i))).collect();
             // The icons are on top of their own card, so the cards are checked apart.
-            items.extend((0..6).flat_map(|n| [Trim(n), ForDiscord(n), Delete(n), DeleteCopy(n)]).map(|i| (i, ALL + 1, at.area(i))));
+            items.extend((0..6).flat_map(|n| [Trim(n), Share(n), ForDiscord(n), Delete(n), DeleteCopy(n)]).map(|i| (i, ALL + 1, at.area(i))));
             items.extend((0..6).map(|n| (Play(n), ALL + 2, at.area(Play(n)))));
             for (n, (a, page, [l, t, r, b])) in items.iter().enumerate() {
                 assert!(*l >= 0 && *t >= 0 && l < r && t < b && *r <= width && (*page > ALL || *b <= height), "{a:?}");
