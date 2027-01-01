@@ -39,15 +39,15 @@ Crust started out as **ClipRust**: *Clip* for the clips, *Rust* for the language
     <td width="50%" align="center"><b>Clips</b><br><br><img src="docs/settings-clips.png" alt="The Clips page of the settings"></td>
   </tr>
   <tr>
+    <td width="50%" align="center"><b>Trim</b><br><br><img src="docs/trim.png" alt="Trimming a clip"></td>
     <td width="50%" align="center"><b>Audio</b><br><br><img src="docs/settings-sound.png" alt="The Audio page of the settings"></td>
+  </tr>
+  <tr>
     <td width="50%" align="center"><b>Hotkeys</b><br><br><img src="docs/settings-hotkeys.png" alt="The Hotkeys page of the settings"></td>
-  </tr>
-  <tr>
     <td width="50%" align="center"><b>Settings</b><br><br><img src="docs/app-page.png" alt="The Settings page"></td>
-    <td width="50%" align="center"><b>Help</b><br><br><img src="docs/settings-help.png" alt="The Help page of the settings"></td>
   </tr>
   <tr>
-    <td colspan="2" align="center"><b>Trim</b><br><br><img src="docs/trim.png" width="50%" alt="Trimming a clip"></td>
+    <td colspan="2" align="center"><b>Help</b><br><br><img src="docs/settings-help.png" width="50%" alt="The Help page of the settings"></td>
   </tr>
 </table>
 
