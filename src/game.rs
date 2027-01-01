@@ -2,7 +2,8 @@
 //! It only asks Windows about windows, never the game itself, so anti-cheat has nothing to see.
 
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+use windows::Win32::System::Diagnostics::ToolHelp::*;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::PWSTR;
@@ -71,6 +72,30 @@ unsafe fn file_name(process: u32) -> Option<String> {
     }
 }
 
+/// The Discord that started the others. Its sound comes from one of those.
+pub fn discord() -> Option<Game> {
+    let mut found = Vec::new();
+    unsafe {
+        let list = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
+        let mut entry = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut more = Process32FirstW(list, &mut entry);
+        while more.is_ok() {
+            let name = String::from_utf16_lossy(entry.szExeFile.split(|c| *c == 0).next().unwrap_or_default()).to_lowercase();
+            if ["discord.exe", "discordptb.exe", "discordcanary.exe"].contains(&name.as_str()) {
+                found.push((entry.th32ProcessID, entry.th32ParentProcessID));
+            }
+            more = Process32NextW(list, &mut entry);
+        }
+        let _ = CloseHandle(list);
+    }
+    first_one(&found).map(|process| Game { window: HWND::default(), process })
+}
+
+/// Of processes with their parents, the one whose parent is not among them.
+fn first_one(all: &[(u32, u32)]) -> Option<u32> {
+    all.iter().find(|(_, parent)| !all.iter().any(|p| p.0 == *parent)).map(|p| p.0)
+}
+
 /// Games with DirectX whose window looks like one for OpenGL.
 const DIRECTX: &[&str] = &["cs2", "dota2"];
 
@@ -89,6 +114,14 @@ impl Game {
         }
     }
 
+    pub fn window(&self) -> HWND {
+        self.window
+    }
+
+    pub fn monitor(&self) -> HMONITOR {
+        unsafe { MonitorFromWindow(self.window, MONITOR_DEFAULTTONEAREST) }
+    }
+
     pub fn is_running(&self) -> bool {
         unsafe {
             match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, self.process) {
@@ -102,6 +135,11 @@ impl Game {
                 Err(e) => e.code() != ERROR_INVALID_PARAMETER.to_hresult(),
             }
         }
+    }
+
+    /// Its file, lowercase and without the folder and `.exe`.
+    pub fn file(&self) -> Option<String> {
+        unsafe { file_name(self.process) }
     }
 
     /// Its window title, made safe for a file name.
@@ -144,6 +182,12 @@ mod tests {
         ] {
             assert_eq!(clean(title).as_deref(), name, "{title}");
         }
+    }
+
+    #[test]
+    fn finds_the_discord_that_started_the_others() {
+        assert_eq!(first_one(&[]), None);
+        assert_eq!(first_one(&[(200, 100), (100, 42), (400, 200)]), Some(100));
     }
 
     #[test]

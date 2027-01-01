@@ -22,6 +22,7 @@ mod settings;
 mod shot;
 mod small;
 mod sound;
+mod status;
 mod toast;
 mod trim;
 mod update;
@@ -42,9 +43,10 @@ use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::ProcessStatus::K32EmptyWorkingSet;
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
-use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegDeleteKeyValueW, RegSetKeyValueW};
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW};
 use windows::Win32::System::SystemInformation::{GetLocalTime, GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::*;
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::Input::KeyboardAndMouse::{HOT_KEY_MODIFIERS, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -74,6 +76,9 @@ const TRIM: usize = 2;
 const NEWS: usize = 3;
 const NEWS_FIRST: u32 = 2_000;
 const NEWS_AGAIN: u32 = 3_600_000;
+/// The timer that looks for a game more often, for a while after another window came to the front.
+const SOON: usize = 4;
+const SOON_EVERY: u32 = 250;
 /// Opened by the user or by Windows, and not looked for a new version yet.
 static FRESH: AtomicBool = AtomicBool::new(false);
 
@@ -175,6 +180,8 @@ struct App {
     game: Option<Game>,
     /// The process of a game the user turned Crust off in, so it stays off.
     skip: u32,
+    /// Only when the user wants it, and only while on.
+    status: Option<status::Status>,
     /// Why the screen could not be captured, for when that is also why a replay is missing.
     problem: String,
 }
@@ -183,12 +190,16 @@ thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
     /// The hidden window of the app. Another one takes its place when new settings were saved.
     static WINDOW: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
+    /// How many times the timer `SOON` still looks.
+    static LOOKS: Cell<u32> = const { Cell::new(0) };
     /// Set when new settings were saved, to start again with them.
     static RESTART: Cell<bool> = const { Cell::new(false) };
     /// Set to start the app again, turned the other way.
     static SWITCH: Cell<bool> = const { Cell::new(false) };
     /// Set to start the app again as the version that took its place.
     static UPDATED: Cell<bool> = const { Cell::new(false) };
+    /// Whether the hotkeys also work with more keys held.
+    static PLAYING: Cell<bool> = const { Cell::new(false) };
     /// The next `App::skip`.
     static SKIP: Cell<u32> = const { Cell::new(0) };
 }
@@ -264,11 +275,11 @@ impl App {
         self.saving("Saving replay");
         let (folder, kind) = self.place("Replay");
         self.write_in_background(move |window| {
-            // Low priority, so writing the file does not disturb the game.
-            unsafe {
-                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
-            }
-            window.notify(match mp4::save_replay(&folder, &kind, snapshot) {
+            // The drive serves the game first then, and not only the CPU.
+            let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) };
+            let saved = mp4::save_replay(&folder, &kind, snapshot);
+            let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END) };
+            window.notify(match saved {
                 Ok(p) => Notice { title: "Replay saved", text: p.display().to_string(), ok: true, recording_ended: false },
                 Err(text) => Notice { title: "Replay not saved", text, ok: false, recording_ended: false },
             });
@@ -460,15 +471,46 @@ fn has_no_chip() -> bool {
     encoder::available(true, false).is_ok_and(|e| e.is_empty())
 }
 
+/// The number of a hotkey with more keys held: the command in the lowest bits, then what is held.
+const HELD: usize = 16;
+
 fn unregister_hotkeys(window: HWND) {
     for id in [SAVE, RECORD, ON_OFF, SMALL, MIC, SHOT] {
         let _ = unsafe { UnregisterHotKey(Some(window), id as i32) };
     }
+    hold_hotkeys(window, false, &[]);
 }
 
-fn register_hotkeys(window: Window, on: bool, config: &Config) {
-    unregister_hotkeys(window.0);
-    let keys = [
+/// Ctrl, Shift or both, when the hotkey doesn't have them itself.
+fn more_held(modifiers: u32) -> impl Iterator<Item = u32> {
+    [2, 4, 6].into_iter().filter(move |m| m & modifiers == 0)
+}
+
+/// Windows ignores a hotkey while another key like Shift is held, which in a game is often: to run or to crouch. So in a
+/// game the hotkeys are also taken with those. Not outside of games, where other apps use them.
+fn hold_hotkeys(window: HWND, playing: bool, keys: &[(usize, &config::Hotkey)]) {
+    if PLAYING.replace(playing) == playing {
+        return;
+    }
+    if !playing {
+        for id in [SAVE, RECORD, ON_OFF, SMALL, MIC, SHOT] {
+            for held in more_held(0) {
+                let _ = unsafe { UnregisterHotKey(Some(window), (id + HELD * held as usize) as i32) };
+            }
+        }
+    }
+    for (id, key) in keys {
+        for held in more_held(key.modifiers) {
+            let modifiers = HOT_KEY_MODIFIERS(key.modifiers | held) | MOD_NOREPEAT;
+            // Fails when that is another hotkey already, which then keeps it.
+            let _ = unsafe { RegisterHotKey(Some(window), (id + HELD * held as usize) as i32, modifiers, key.vk) };
+        }
+    }
+}
+
+/// The hotkeys that work now.
+fn hotkeys(on: bool, config: &Config) -> Vec<(usize, &config::Hotkey)> {
+    let mut keys = vec![
         (ON_OFF, &config.on_off_key),
         (SMALL, &config.discord_key),
         (SAVE, &config.save_key),
@@ -476,8 +518,13 @@ fn register_hotkeys(window: Window, on: bool, config: &Config) {
         (SHOT, &config.shot_key),
         (MIC, &config.mic_key),
     ];
-    let count = if !on { 2 } else if config.mic { 6 } else { 5 };
-    for (id, key) in keys.into_iter().take(count) {
+    keys.truncate(if !on { 2 } else if config.mic { 6 } else { 5 });
+    keys
+}
+
+fn register_hotkeys(window: Window, on: bool, config: &Config) {
+    unregister_hotkeys(window.0);
+    for (id, key) in hotkeys(on, config) {
         let modifiers = HOT_KEY_MODIFIERS(key.modifiers) | MOD_NOREPEAT;
         if unsafe { RegisterHotKey(Some(window.0), id as i32, modifiers, key.vk) }.is_err() {
             window.notify(Notice {
@@ -556,11 +603,30 @@ pub fn restart_updated() {
     let _ = unsafe { PostMessageW(Some(WINDOW.get()), WM_UPDATED, WPARAM(0), LPARAM(0)) };
 }
 
-/// Turns on when a game is in front, and off after it closed. Runs every few seconds.
+/// Windows calls this when another window comes to the front, so a game is seen right away.
+extern "system" fn in_front(_: HWINEVENTHOOK, _: u32, _: HWND, _: i32, _: i32, _: u32, _: u32) {
+    // A game often covers the screen only a moment later.
+    LOOKS.set(10_000 / SOON_EVERY);
+    unsafe {
+        SetTimer(Some(WINDOW.get()), SOON, SOON_EVERY, None);
+        // Not looked for here, because Windows may call this in the middle of something else.
+        let _ = PostMessageW(Some(WINDOW.get()), WM_TIMER, WPARAM(SOON), LPARAM(0));
+    }
+}
+
+/// Turns on when a game is in front, and off after it closed, if that was chosen. Runs every few seconds.
 fn watch(window: HWND) {
     let found = game::current();
     let switch = APP.with_borrow_mut(|a| {
         let Some(a) = a else { return false };
+        let (playing, recording) = (found.or(a.game.filter(Game::is_running)), a.recording);
+        if let Some(s) = &mut a.status {
+            s.update(playing, recording);
+        }
+        hold_hotkeys(window, found.is_some(), if found.is_some() { hotkeys(a.on, &a.config) } else { Vec::new() }.as_slice());
+        if !a.config.auto_on_off {
+            return false;
+        }
         match found {
             Some(g) if a.on => {
                 a.game = Some(g);
@@ -573,6 +639,21 @@ fn watch(window: HWND) {
     if switch {
         command(window, ON_OFF);
     }
+}
+
+const OWN_KEY: PCWSTR = w!("Software\\Crust");
+
+/// Where Crust ran the last time. A new copy in another folder would start without the settings, and the clips seem gone.
+fn last_folder() -> Option<PathBuf> {
+    let (mut text, mut bytes) = ([0u16; 1024], 2048);
+    unsafe { RegGetValueW(HKEY_CURRENT_USER, OWN_KEY, w!("Folder"), RRF_RT_REG_SZ, None, Some(text.as_mut_ptr() as _), Some(&mut bytes)) }.ok().ok()?;
+    Some(String::from_utf16_lossy(&text[..(bytes as usize / 2).saturating_sub(1)]).into())
+}
+
+fn remember_folder() {
+    let folder = HSTRING::from(app_folder().as_os_str());
+    let bytes = (folder.len() + 1) as u32 * 2;
+    let _ = unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, OWN_KEY, w!("Folder"), REG_SZ.0, Some(folder.as_ptr() as _), bytes) };
 }
 
 /// Written on every start, so it is still right after the app was moved.
@@ -629,7 +710,7 @@ extern "system" fn on_message(window: HWND, message: u32, wparam: WPARAM, lparam
     static TASKBAR_CREATED: OnceLock<u32> = OnceLock::new();
     let taskbar_created = *TASKBAR_CREATED.get_or_init(|| unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) });
     match message {
-        WM_HOTKEY => command(window, wparam.0),
+        WM_HOTKEY => command(window, wparam.0 % HELD),
         WM_COMMAND => command(window, wparam.0 & 0xFFFF),
         WM_TRAY if lparam.0 as u32 == WM_LBUTTONUP => command(window, SETTINGS),
         WM_TRAY if lparam.0 as u32 == WM_RBUTTONUP => command(window, menu_command(window)),
@@ -643,7 +724,15 @@ extern "system" fn on_message(window: HWND, message: u32, wparam: WPARAM, lparam
             unsafe { SetTimer(Some(window), NEWS, NEWS_AGAIN, None) };
             look_for_news();
         }
-        WM_TIMER => watch(window),
+        WM_TIMER => {
+            if wparam.0 == SOON {
+                LOOKS.set(LOOKS.get().saturating_sub(1));
+                if LOOKS.get() == 0 {
+                    let _ = unsafe { KillTimer(Some(window), SOON) };
+                }
+            }
+            watch(window);
+        }
         WM_NOTICE => {
             let notice = unsafe { Box::from_raw(lparam.0 as *mut Notice) };
             APP.with_borrow_mut(|a| {
@@ -694,7 +783,12 @@ fn run(on: bool, show_settings: bool, skip: u32) -> std::result::Result<(), Stri
         if on {
             MFStartup(MF_VERSION, MFSTARTUP_FULL).map_err(text)?;
         }
-        let config = config::load(&config::file(&app_folder()), on && has_no_chip())?;
+        let file = config::file(&app_folder());
+        if let Some(before) = last_folder() {
+            config::bring(&before, &file);
+        }
+        let config = config::load(&file, on && has_no_chip())?;
+        remember_folder();
         set_autostart(config.autostart, config.autostart_on);
         audio::MUTED.store(config.mic_muted, Ordering::Relaxed);
         // On its own, because a sleeping drive takes seconds to wake up.
@@ -728,7 +822,7 @@ fn run(on: bool, show_settings: bool, skip: u32) -> std::result::Result<(), Stri
         let window = Window(hwnd);
         WINDOW.set(hwnd);
 
-        let shared: Shared = Arc::new(Mutex::new(Buffer::new(config.replay_seconds, config.mic && config.mic_file)));
+        let shared: Shared = Arc::new(Mutex::new(Buffer::new(config.replay_seconds, if config.mic { config.apart } else { config::Apart::No })));
         let tray_size = GetSystemMetrics(SM_CXSMICON);
         let app = App {
             window,
@@ -744,6 +838,7 @@ fn run(on: bool, show_settings: bool, skip: u32) -> std::result::Result<(), Stri
             ],
             game: game::current().filter(|_| on && config.auto_on_off),
             skip,
+            status: (on && config.discord_status && !status::APP.is_empty()).then(status::Status::new),
             problem: String::new(),
         };
         app.tray(NIM_ADD, None);
@@ -753,9 +848,10 @@ fn run(on: bool, show_settings: bool, skip: u32) -> std::result::Result<(), Stri
         if !settings::is_active() {
             register_hotkeys(window, on, &config);
         }
-        if config.auto_on_off {
-            SetTimer(Some(hwnd), 1, 3000, None);
-        }
+        SetTimer(Some(hwnd), 1, 3000, None);
+        // Only while it waits for a game, so it costs nothing while recording.
+        let hook = (!on && config.auto_on_off)
+            .then(|| SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(in_front), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS));
         SetTimer(Some(hwnd), NEWS, NEWS_FIRST, None);
         if on {
             SetTimer(Some(hwnd), TRIM, 4000, None);
@@ -815,6 +911,9 @@ fn run(on: bool, show_settings: bool, skip: u32) -> std::result::Result<(), Stri
             DispatchMessageW(&message);
         }
 
+        if let Some(hook) = hook {
+            let _ = UnhookWinEvent(hook);
+        }
         if let Some(mut app) = APP.take() {
             app.tray(NIM_DELETE, None);
             app.finish_files();
@@ -834,7 +933,7 @@ fn start() -> std::result::Result<(), String> {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     if arguments.first().is_some_and(|a| a == "small") {
         let config = config::load(&config::file(&app_folder()), false)?;
-        small::run(&config.output, config.own_volume, arguments.get(1).map(Into::into));
+        small::run(&config.output, config.own_volume, config.discord_hevc, arguments.get(1).map(Into::into));
         return Ok(());
     }
     if let [what, clip, width] = &arguments[..]

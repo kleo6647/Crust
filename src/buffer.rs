@@ -1,3 +1,4 @@
+use crate::config::Apart;
 use crate::drive::Place;
 use crate::pack::Packed;
 use std::collections::VecDeque;
@@ -55,8 +56,8 @@ pub struct VideoFormat {
 }
 
 pub enum Event {
-    /// The second one tells whether the microphone is kept apart.
-    Format(Arc<VideoFormat>, bool),
+    /// The second one tells how the microphone is kept apart.
+    Format(Arc<VideoFormat>, Apart),
     Video(Packet),
     Audio(Sound),
 }
@@ -67,8 +68,8 @@ pub struct Buffer {
     format: Option<Arc<VideoFormat>>,
     video: VecDeque<Frame>,
     audio: VecDeque<PackedSound>,
-    /// Whether the microphone is kept apart.
-    apart: bool,
+    /// How the microphone is kept apart.
+    apart: Apart,
     recorder: Option<Sender<Event>>,
 }
 
@@ -78,11 +79,11 @@ pub struct Snapshot {
     pub format: Arc<VideoFormat>,
     pub video: Vec<Frame>,
     pub audio: Vec<PackedSound>,
-    pub apart: bool,
+    pub apart: Apart,
 }
 
 impl Buffer {
-    pub fn new(seconds: u32, apart: bool) -> Self {
+    pub fn new(seconds: u32, apart: Apart) -> Self {
         Buffer { keep: seconds as i64 * SECOND, apart, ..Default::default() }
     }
 
@@ -190,7 +191,7 @@ mod tests {
 
     #[test]
     fn keeps_requested_length_and_starts_on_keyframe() {
-        let mut b = Buffer::new(5, false);
+        let mut b = Buffer::new(5, Apart::No);
         b.set_format(VideoFormat { width: 2, height: 2, fps: 10, bitrate: 1, hevc: false, header: vec![] });
         for i in 0..200 {
             b.push_video(packet(i * SECOND / 10, i % 10 == 0));
@@ -207,7 +208,7 @@ mod tests {
 
     #[test]
     fn format_change_drops_old_video() {
-        let mut b = Buffer::new(5, false);
+        let mut b = Buffer::new(5, Apart::No);
         let f = |w| VideoFormat { width: w, height: 2, fps: 10, bitrate: 1, hevc: false, header: vec![] };
         b.set_format(f(2));
         b.push_video(packet(0, true));

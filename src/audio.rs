@@ -1,5 +1,5 @@
 use crate::buffer::{Packet, SECOND, Shared};
-use crate::config::Config;
+use crate::config::{Apart, Config};
 use crate::game::{self, Game};
 use crate::now;
 use std::collections::VecDeque;
@@ -81,34 +81,64 @@ impl Timeline {
     }
 }
 
+/// Waits 100 ms. Windows keeps a second of sound, so collecting it rarely loses nothing and saves CPU,
+/// but of a single app it only keeps 30 ms.
+fn wait(game: &mut Track, mut discord: Option<&mut Track>) {
+    if game.game.is_none() {
+        return std::thread::sleep(Duration::from_millis(100));
+    }
+    for _ in 0..10 {
+        std::thread::sleep(Duration::from_millis(10));
+        // `poll` gets the same error and handles it.
+        let _ = game.collect();
+        if let Some(d) = &mut discord {
+            let _ = d.collect();
+        }
+    }
+}
+
 /// Collects what the PC plays and the microphone, mixed or apart.
 pub fn run(shared: &Shared, config: &Config, stop: &AtomicBool, report: impl Fn(&str)) {
     let mut game = Track::new(eRender, config.output_device.clone());
     game.off = !config.pc_sound;
     game.game_only = config.game_only;
     let mut voice = config.mic.then(|| Track::new(eCapture, config.mic_device.clone()));
+    let mut discord = (config.pc_sound && config.game_only && config.discord_sound).then(|| Track { discord: true, ..Track::new(eRender, String::new()) });
     if config.pc_sound && config.game_only {
         // A busy game must not make this late, see `wait`.
         let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
     }
     while !stop.load(Ordering::Relaxed) {
-        game.wait();
+        wait(&mut game, discord.as_mut());
         if let Some(e) = game.poll() {
             crate::log(&format!("Sound: {e}"));
+        }
+        if let Some(d) = &mut discord {
+            // Without a game everything is recorded, and Discord with it.
+            d.off = game.game.is_none();
+            if d.off {
+                d.device = None;
+            }
+            if let Some(e) = d.poll() {
+                crate::log(&format!("Discord sound: {e}"));
+            }
         }
         if let Some(e) = voice.as_mut().and_then(Track::poll) {
             report(&format!("Check that it is plugged in and that Windows lets apps use it. {e}"));
         }
         while let Some(p) = game.packets.front() {
-            // The microphone may arrive a little later than the game's sound.
-            if voice.as_ref().is_some_and(|v| end(p) > v.timeline.next()) {
+            // The others may arrive a little later than the game's sound.
+            if [&voice, &discord].into_iter().flatten().any(|t| end(p) > t.timeline.next()) {
                 break;
             }
-            let p = louder(game.packets.pop_front().unwrap(), config.pc_volume);
+            let mut p = louder(game.packets.pop_front().unwrap(), config.pc_volume);
+            if let Some(d) = &mut discord {
+                p = mix(p, &mut d.packets, config.discord_volume);
+            }
             let volume = if MUTED.load(Ordering::Relaxed) { 0 } else { config.mic_volume };
             let sound = match &mut voice {
                 None => (p, None),
-                Some(v) if config.mic_file => {
+                Some(v) if config.apart != Apart::No => {
                     let silence = Packet { data: vec![0; p.data.len()].into(), ..p };
                     let mic = mix(silence, &mut v.packets, volume);
                     (p, Some(mic))
@@ -169,6 +199,8 @@ struct Track {
     /// Records only the game instead of the device, as long as one is running.
     game_only: bool,
     game: Option<Game>,
+    /// Records only Discord, while it is running.
+    discord: bool,
     timeline: Timeline,
     packets: VecDeque<Packet>,
     devices: Option<IMMDeviceEnumerator>,
@@ -185,25 +217,13 @@ impl Track {
             off: false,
             game_only: false,
             game: None,
+            discord: false,
             timeline: Timeline { start: now(), frames: 0 },
             packets: VecDeque::new(),
             devices: None,
             device: None,
             polls: 0,
             last_error: String::new(),
-        }
-    }
-
-    /// Waits 100 ms. Windows keeps a second of sound, so collecting it rarely loses nothing and saves CPU,
-    /// but of a single app it only keeps 30 ms.
-    fn wait(&mut self) {
-        if self.game.is_none() {
-            return std::thread::sleep(Duration::from_millis(100));
-        }
-        for _ in 0..10 {
-            std::thread::sleep(Duration::from_millis(10));
-            // `poll` gets the same error and handles it.
-            let _ = self.collect();
         }
     }
 
@@ -227,6 +247,16 @@ impl Track {
         // Once a second, follow the user to another device.
         let check = self.polls % 10 == 0;
         self.polls += 1;
+        if self.discord {
+            // Looking at every process takes a few milliseconds, so only every 3 seconds.
+            if self.polls % 30 == 1 && !self.game.is_some_and(|d| d.is_running()) {
+                self.game = game::discord();
+                self.device = self.game.map(|d| Device::of_process(d.process, String::new())).transpose()?;
+            } else if self.device.is_none() && check {
+                self.device = self.game.map(|d| Device::of_process(d.process, String::new())).transpose()?;
+            }
+            return self.collect();
+        }
         if check {
             if self.devices.is_none() {
                 self.devices = Some(unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)? });
@@ -518,7 +548,7 @@ mod tests {
             let mut track = Track::new(eRender, String::new());
             track.game = game;
             for _ in 0..22 {
-                track.wait();
+                wait(&mut track, None);
                 assert_eq!(track.poll(), None);
             }
             // The first moment is silence, until the device is open.

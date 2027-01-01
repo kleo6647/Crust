@@ -4,7 +4,7 @@
 use crate::buffer::{Packet, SECOND};
 use crate::mp4::set_video_attributes;
 use crate::toast::Look;
-use crate::{game, mp4, nvidia, sound, toast, video};
+use crate::{encoder, game, mp4, nvidia, sound, toast, video};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -32,9 +32,12 @@ const MARK: &str = " Discord";
 const PART: &str = " part";
 const KEEP: Duration = Duration::from_secs(24 * 60 * 60);
 
+/// What goes in the log when Windows misses what it needs.
+const NO_CODEC: &str = "The clip is HEVC, which Windows can't open on this PC. Get HEVC Video Extensions from the Microsoft Store, or turn off \"Smaller video (HEVC)\" on the Recording page for new clips.";
+
 /// Makes the copy next to a clip, or else the newest one, and puts it on the clipboard, to paste into a chat.
 /// `volume` is for Crust's own sounds.
-pub fn run(folder: &Path, volume: u32, clip: Option<PathBuf>) {
+pub fn run(folder: &Path, volume: u32, hevc: bool, clip: Option<PathBuf>) {
     let _single = unsafe {
         let single = CreateMutexW(None, false, w!("CrustDiscordCopy"));
         if GetLastError() == ERROR_ALREADY_EXISTS {
@@ -48,11 +51,11 @@ pub fn run(folder: &Path, volume: u32, clip: Option<PathBuf>) {
     };
     let (text, notes, copy) = match clip.or_else(|| newest(folder)) {
         None => ("No clip to copy yet", sound::PROBLEM, None),
-        Some(clip) => match copy_of(&clip).and_then(|c| to_clipboard(&c).map(|_| c).map_err(|e| e.message().to_string())) {
+        Some(clip) => match copy_of(&clip, hevc).and_then(|c| to_clipboard(&c).map(|_| c).map_err(|e| e.message().to_string())) {
             Ok(copy) => ("Copied|Press Ctrl+V in Discord", sound::SAVED, Some(copy)),
             Err(e) => {
                 crate::log(&format!("Discord copy: {e}"));
-                ("Could not make the Discord copy", sound::PROBLEM, None)
+                (if e == NO_CODEC { "Windows can't open this HEVC clip|Turn HEVC off for new clips" } else { "Could not make the Discord copy" }, sound::PROBLEM, None)
             }
         },
     };
@@ -62,22 +65,22 @@ pub fn run(folder: &Path, volume: u32, clip: Option<PathBuf>) {
     let _ = toast.join();
 }
 
-/// Every video in the folder and the folders of the games in it, with the time it was last written.
-fn videos(folder: &Path) -> Vec<(SystemTime, PathBuf, u64)> {
-    fn look(folder: &Path, deeper: bool, found: &mut Vec<(SystemTime, PathBuf, u64)>) {
+/// Every file of a kind in the folder and the folders of the games in it, with the time it was last written.
+fn files(folder: &Path, kind: &str) -> Vec<(SystemTime, PathBuf, u64)> {
+    fn look(folder: &Path, kind: &str, deeper: bool, found: &mut Vec<(SystemTime, PathBuf, u64)>) {
         for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
             let (path, Ok(info)) = (entry.path(), entry.metadata()) else { continue };
             if info.is_dir() {
                 if deeper {
-                    look(&path, false, found);
+                    look(&path, kind, false, found);
                 }
-            } else if let (true, Ok(time)) = (path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4")), info.modified()) {
+            } else if let (true, Ok(time)) = (path.extension().is_some_and(|e| e.eq_ignore_ascii_case(kind)), info.modified()) {
                 found.push((time, path, info.len()));
             }
         }
     }
     let mut found = Vec::new();
-    look(folder, true, &mut found);
+    look(folder, kind, true, &mut found);
     found
 }
 
@@ -88,8 +91,17 @@ pub fn copy_name(clip: &Path) -> PathBuf {
 
 /// Newest first with their size in bytes, without the copies.
 pub fn clips(folder: &Path) -> Vec<(PathBuf, u64)> {
-    let mut found = videos(folder);
+    let mut found = files(folder, "mp4");
     found.retain(|(_, path, _)| !path.file_stem().is_some_and(|n| n.to_string_lossy().contains(MARK)));
+    newest_first(found)
+}
+
+/// The same for screenshots.
+pub fn screenshots(folder: &Path) -> Vec<(PathBuf, u64)> {
+    newest_first(files(folder, "png"))
+}
+
+fn newest_first(mut found: Vec<(SystemTime, PathBuf, u64)>) -> Vec<(PathBuf, u64)> {
     found.sort();
     found.into_iter().rev().map(|f| (f.1, f.2)).collect()
 }
@@ -97,7 +109,7 @@ pub fn clips(folder: &Path) -> Vec<(PathBuf, u64)> {
 /// Deletes copies that were not used for a day: Discord has its own by then. A copy stays if its clip is gone, because
 /// then it is all that is left, and that also leaves alone files that only happen to be named like a copy.
 pub fn clean_up(folder: &Path) {
-    for (time, path, _) in videos(folder) {
+    for (time, path, _) in files(folder, "mp4") {
         let name = path.file_stem().unwrap_or_default().to_string_lossy();
         let Some(clip) = name.strip_suffix(MARK).or_else(|| name.strip_suffix(PART)?.strip_suffix(MARK)) else { continue };
         if time.elapsed().is_ok_and(|age| age > KEEP) && path.with_file_name(format!("{clip}.mp4")).exists() {
@@ -120,21 +132,31 @@ fn newest(folder: &Path) -> Option<PathBuf> {
     clips(folder).into_iter().map(|c| c.0).find(finished)
 }
 
-fn copy_of(clip: &Path) -> std::result::Result<PathBuf, String> {
-    let size = std::fs::metadata(clip).map_err(|e| e.to_string())?.len();
-    let plays = plays_hevc();
-    let fits = size <= LIMIT;
-    if fits && (plays || !is_hevc(clip)) {
+fn copy_of(clip: &Path, hevc: bool) -> std::result::Result<PathBuf, String> {
+    // A screenshot goes as it is.
+    if clip.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")) {
         return Ok(clip.into());
+    }
+    let size = std::fs::metadata(clip).map_err(|e| e.to_string())?.len();
+    // A copy that this PC can't play is no good, whatever was chosen.
+    let hevc = hevc && plays_hevc();
+    let fits = size <= LIMIT;
+    if fits && (hevc || !is_hevc(clip)) {
+        return Ok(clip.into());
+    }
+    if is_hevc(clip) && !encoder::opens_hevc() {
+        // Others may still be able to play it.
+        return if fits { Ok(clip.into()) } else { Err(NO_CODEC.into()) };
     }
     let name = |end: &str| clip.with_file_name(format!("{}{MARK}{end}.mp4", clip.file_stem().unwrap_or_default().to_string_lossy()));
     let copy = name("");
-    if !copy.exists() {
+    // Made again when the other format was chosen since.
+    if !copy.exists() || is_hevc(&copy) != hevc {
         let text = if game::current().is_some() { "Making a Discord copy|Slower while you play" } else { "Making a Discord copy" };
         toast::show(text, Look::On, None);
         // Gets its real name when it is complete.
         let part = name(PART);
-        let made = make(clip, &part, plays).and_then(|_| std::fs::rename(&part, &copy).map_err(|e| e.to_string()));
+        let made = make(clip, &part, hevc).and_then(|_| std::fs::rename(&part, &copy).map_err(|e| e.to_string()));
         if made.is_err() {
             let _ = std::fs::remove_file(&part);
             if fits {
@@ -212,11 +234,12 @@ fn make(clip: &Path, copy: &Path, hevc: bool) -> std::result::Result<(), String>
         for _ in 0..3 {
             // From the best looking one to the one that works everywhere.
             let best = if hevc {
-                shrink(clip, copy, room, How::Nvidia).or_else(|_| shrink(clip, copy, room, How::Hevc))
+                shrink(clip, copy, room, How::NvidiaHevc).or_else(|_| shrink(clip, copy, room, How::Hevc))
             } else {
                 Err(String::new())
             };
-            best.or_else(|_| shrink(clip, copy, room, How::H264))
+            best.or_else(|_| shrink(clip, copy, room, How::Nvidia))
+                .or_else(|_| shrink(clip, copy, room, How::H264))
                 .or_else(|_| shrink(clip, copy, room, How::Cpu))?;
             let size = std::fs::metadata(copy).map_err(|e| e.to_string())?.len();
             if size <= LIMIT {
@@ -233,7 +256,9 @@ fn make(clip: &Path, copy: &Path, hevc: bool) -> std::result::Result<(), String>
 
 #[derive(Clone, Copy, PartialEq)]
 enum How {
-    /// HEVC with B-frames, which look much better at this size. Windows does not offer them.
+    /// The first two have B-frames, which look much better at this size. Windows does not offer them.
+    NvidiaHevc,
+    /// H.264. The idea to use it for copies is from realpeyaj.
     Nvidia,
     /// The next two use a chip through Windows, so any brand of graphics card works.
     Hevc,
@@ -262,8 +287,10 @@ fn plan(room: u64, duration: i64, (width, height): (u32, u32), fps: u32, how: Ho
         ..300_000 => return None,
         300_000..1_000_000 => (480, 30),
         1_000_000..1_800_000 => (720, 30),
-        1_800_000..5_000_000 if how == How::Nvidia => (1080, 60),
+        1_800_000..5_000_000 if how == How::NvidiaHevc => (1080, 60),
         1_800_000..5_000_000 if how == How::Hevc => (1080, 30),
+        // At 2 Mbit/s, 720p looked a little better than 1080p (VMAF 79.7 and 78.0).
+        3_500_000..5_000_000 if how == How::Nvidia => (1080, 60),
         1_800_000..5_000_000 => (720, 60),
         _ => (1080, 60),
     };
@@ -280,7 +307,7 @@ fn shrink(clip: &Path, copy: &Path, room: u64, how: How) -> std::result::Result<
 /// None when the clip is too long.
 #[allow(non_upper_case_globals)] // Windows' own names
 unsafe fn shrink_file(clip: &Path, copy: &Path, room: u64, how: How) -> Result<Option<()>> {
-    let hevc = matches!(how, How::Nvidia | How::Hevc);
+    let hevc = matches!(how, How::NvidiaHevc | How::Hevc);
     unsafe {
         let attributes = || -> Result<IMFAttributes> {
             let mut a = None;
@@ -309,7 +336,12 @@ unsafe fn shrink_file(clip: &Path, copy: &Path, room: u64, how: How) -> Result<O
             let Ok(kind) = reader.GetNativeMediaType(stream, 0) else { break };
             match kind.GetGUID(&MF_MT_MAJOR_TYPE)? {
                 MFMediaType_Video if video.is_none() => video = Some((stream, kind)),
-                MFMediaType_Audio if audio.is_none() => audio = Some(stream),
+                // Windows lists the first one, with the game and the microphone together, last.
+                MFMediaType_Audio => {
+                    if let Some(other) = audio.replace(stream) {
+                        reader.SetStreamSelection(other, false)?;
+                    }
+                }
                 _ => reader.SetStreamSelection(stream, false)?,
             }
         }
@@ -320,8 +352,8 @@ unsafe fn shrink_file(clip: &Path, copy: &Path, room: u64, how: How) -> Result<O
         let whole = [(size >> 32) as u32, size as u32];
         let Some(plan) = plan(room, duration, whole.into(), source_fps, how) else { return Ok(None) };
         let mut nvidia = match &device {
-            Some(d) if how == How::Nvidia => {
-                Some(nvidia::Encoder::new(d, whole, [plan.width, plan.height], plan.fps, plan.video_bitrate)?)
+            Some(d) if matches!(how, How::NvidiaHevc | How::Nvidia) => {
+                Some(nvidia::Encoder::new(d, whole, [plan.width, plan.height], plan.fps, plan.video_bitrate, hevc)?)
             }
             _ => None,
         };
@@ -444,9 +476,12 @@ mod tests {
         let at = |seconds: i64| plan(LIMIT, seconds * SECOND, (2560, 1440), 60, How::H264);
         let minute = at(60).unwrap();
         assert_eq!((minute.width, minute.height, minute.fps), (1280, 720, 60));
-        for (how, fps) in [(How::Nvidia, 60), (How::Hevc, 30)] {
+        for (how, fps) in [(How::NvidiaHevc, 60), (How::Hevc, 30)] {
             let hevc = plan(LIMIT, 60 * SECOND, (2560, 1440), 60, how).unwrap();
             assert_eq!((hevc.width, hevc.height, hevc.fps), (1920, 1080, fps));
+        }
+        for (seconds, height) in [(40, 1080), (60, 720)] {
+            assert_eq!(plan(LIMIT, seconds * SECOND, (2560, 1440), 60, How::Nvidia).unwrap().height, height);
         }
         assert_eq!(at(20).unwrap().height, 1080);
         assert_eq!((at(120).unwrap().height, at(120).unwrap().fps), (720, 30));

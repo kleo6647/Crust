@@ -23,6 +23,8 @@ pub struct Config {
     pub stretch: bool,
     /// Takes a third less memory and space, but some players cannot open it.
     pub hevc: bool,
+    /// Makes the copies for Discord in HEVC. They look sharper, but don't play for everyone.
+    pub discord_hevc: bool,
     /// Off leaves the mouse cursor out of the video.
     pub mouse: bool,
     /// Keeps the replay on the drive of the output folder instead of in memory.
@@ -42,7 +44,16 @@ pub struct Config {
     /// The id of the speakers or headset whose sound is recorded, or empty for the one chosen in Windows.
     pub output_device: String,
     /// Also saves the game and the microphone as sound files of their own, for editing.
-    pub mic_file: bool,
+    pub apart: Apart,
+    /// With `game_only`, also records Discord.
+    pub discord_sound: bool,
+    pub discord_volume: u32,
+    /// Shows the game and Crust on the user's Discord profile.
+    pub discord_status: bool,
+    /// Lets Crust run before other programs while frames get lost.
+    pub boost: bool,
+    /// How good every picture has to look, where lower is better. The bit rate is only the limit then. 0 is off.
+    pub quality: u32,
     /// Of the sounds Crust itself makes.
     pub own_volume: u32,
     pub save_key: Hotkey,
@@ -64,6 +75,28 @@ pub struct Config {
     pub desktop_folder: bool,
     /// How big the settings window is. The window itself keeps it inside the screen.
     pub window_size: (u32, u32),
+}
+
+impl Config {
+    /// Whether Discord is recorded next to the game.
+    pub fn discord_heard(&self) -> bool {
+        self.pc_sound && self.game_only && self.discord_sound
+    }
+}
+
+/// Instead of the id of a monitor: the one the game is on, or only the window of the game.
+pub const ACTIVE: &str = "active";
+pub const GAME: &str = "game";
+
+/// How the game and the microphone are also kept apart, for editing.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum Apart {
+    #[default]
+    No,
+    /// As two sound files next to the clip.
+    Files,
+    /// As two more tracks in the clip.
+    Tracks,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -106,6 +139,20 @@ pub fn file(folder: &Path) -> PathBuf {
     let file = folder.join("config.txt");
     let other = std::fs::read(&file).is_ok_and(|t| !t.is_empty() && !String::from_utf8_lossy(&t).contains("replay_seconds"));
     if other { folder.join("crust-config.txt") } else { file }
+}
+
+/// Takes over the settings of a Crust in another folder, when there are none at `path` yet. Its clips stay where they are,
+/// and are found there.
+pub fn bring(folder: &Path, path: &Path) {
+    let old = file(folder);
+    if path.exists() || !old.exists() {
+        return;
+    }
+    if let Ok(config) = load(&old, false)
+        && config.output.exists()
+    {
+        let _ = save(path, &config);
+    }
 }
 
 /// Reads the config, creating it on first run. no_chip picks lighter settings for that first run.
@@ -152,6 +199,7 @@ fn defaults(base: &Path) -> Config {
         video_size: Some((1920, 1080)),
         stretch: true,
         hevc: false,
+        discord_hevc: false,
         mouse: true,
         drive: false,
         pc_sound: true,
@@ -163,7 +211,12 @@ fn defaults(base: &Path) -> Config {
         mic_volume: 100,
         mic_device: String::new(),
         output_device: String::new(),
-        mic_file: false,
+        apart: Apart::No,
+        discord_sound: false,
+        discord_volume: 100,
+        discord_status: true,
+        boost: true,
+        quality: 0,
         own_volume: 100,
         save_key: hotkey_from(2, 0x79).unwrap(),
         record_key: hotkey_from(2, 0x78).unwrap(),
@@ -190,25 +243,34 @@ fn to_text(c: &Config, base: &Path) -> String {
     };
     format!(
         "# Written by the settings window. Right-click the Crust icon near the clock, then Settings.\n\
-         replay_seconds = {}\nbitrate_mbps = {}\nfps = {}\nmonitor = {}\nvideo_size = {size}\nstretch = {}\nhevc = {}\nmouse = {}\nreplay_in = {}\npc_sound = {}\ngame_sound_only = {}\noutput_device = {}\npc_volume = {}\nmic = {}\nmic_muted = {}\nmic_volume = {}\nmic_device = {}\nmic_own_file = {}\ncrust_volume = {}\n\
-         save_replay_key = {}\nrecord_key = {}\non_off_key = {}\ndiscord_copy_key = {}\nmic_key = {}\nscreenshot_key = {}\nstart_with_windows = {}\nstart_turned_on = {}\nauto_on_off = {}\noutput_folder = {}\ndesktop_folder = {}\nsettings_window_size = {}x{}\n",
+         replay_seconds = {}\nbitrate_mbps = {}\nconstant_quality = {}\nfps = {}\nmonitor = {}\nvideo_size = {size}\nstretch = {}\nhevc = {}\ndiscord_copy = {}\nmouse = {}\nreplay_in = {}\npc_sound = {}\ngame_sound_only = {}\ndiscord_sound = {}\ndiscord_volume = {}\ndiscord_status = {}\noutput_device = {}\npc_volume = {}\nmic = {}\nmic_muted = {}\nmic_volume = {}\nmic_device = {}\nmic_own_file = {}\ncrust_volume = {}\n\
+         save_replay_key = {}\nrecord_key = {}\non_off_key = {}\ndiscord_copy_key = {}\nmic_key = {}\nscreenshot_key = {}\nstart_with_windows = {}\nstart_turned_on = {}\nauto_on_off = {}\ngo_first_when_busy = {}\noutput_folder = {}\ndesktop_folder = {}\nsettings_window_size = {}x{}\n",
         c.replay_seconds,
         c.bitrate_mbps,
+        c.quality,
         c.fps,
         c.monitor,
         if c.stretch { "on" } else { "off" },
         if c.hevc { "on" } else { "off" },
+        if c.discord_hevc { "hevc" } else { "h264" },
         if c.mouse { "on" } else { "off" },
         if c.drive { "drive" } else { "ram" },
         if c.pc_sound { "on" } else { "off" },
         if c.game_only { "on" } else { "off" },
+        if c.discord_sound { "on" } else { "off" },
+        c.discord_volume,
+        if c.discord_status { "on" } else { "off" },
         c.output_device,
         c.pc_volume,
         if c.mic { "on" } else { "off" },
         if c.mic_muted { "on" } else { "off" },
         c.mic_volume,
         c.mic_device,
-        if c.mic_file { "on" } else { "off" },
+        match c.apart {
+            Apart::No => "off",
+            Apart::Files => "on",
+            Apart::Tracks => "tracks",
+        },
         c.own_volume,
         c.save_key.saved(),
         c.record_key.saved(),
@@ -219,6 +281,7 @@ fn to_text(c: &Config, base: &Path) -> String {
         if c.autostart { "on" } else { "off" },
         if c.autostart_on { "on" } else { "off" },
         if c.auto_on_off { "on" } else { "off" },
+        if c.boost { "on" } else { "off" },
         output.display(),
         if c.desktop_folder { "on" } else { "off" },
         c.window_size.0,
@@ -253,6 +316,13 @@ fn parse(text: &str, base: &Path) -> Result<Config, String> {
             "video_size" => c.video_size = parse_size(value)?,
             "stretch" => c.stretch = switch()?,
             "hevc" => c.hevc = switch()?,
+            "discord_copy" => {
+                c.discord_hevc = match value {
+                    "hevc" => true,
+                    "h264" => false,
+                    _ => return Err("discord_copy must be h264 or hevc".into()),
+                }
+            }
             "mouse" => c.mouse = switch()?,
             "replay_in" => {
                 c.drive = match value {
@@ -269,7 +339,19 @@ fn parse(text: &str, base: &Path) -> Result<Config, String> {
             "mic_volume" => c.mic_volume = number(*MIC_VOLUMES.start(), *MIC_VOLUMES.end())?,
             "mic_device" => c.mic_device = value.into(),
             "output_device" => c.output_device = value.into(),
-            "mic_own_file" => c.mic_file = switch()?,
+            "mic_own_file" => {
+                c.apart = match value {
+                    "off" => Apart::No,
+                    "on" => Apart::Files,
+                    "tracks" => Apart::Tracks,
+                    _ => return Err("mic_own_file must be on, off or tracks".into()),
+                }
+            }
+            "discord_sound" => c.discord_sound = switch()?,
+            "discord_volume" => c.discord_volume = number(*PC_VOLUMES.start(), *PC_VOLUMES.end())?,
+            "discord_status" => c.discord_status = switch()?,
+            "go_first_when_busy" => c.boost = switch()?,
+            "constant_quality" => c.quality = number(0, 51)?,
             "crust_volume" => c.own_volume = number(*OWN_VOLUMES.start(), *OWN_VOLUMES.end())?,
             "save_replay_key" => c.save_key = parse_hotkey(value)?,
             "record_key" => c.record_key = parse_hotkey(value)?,
@@ -303,7 +385,7 @@ fn parse(text: &str, base: &Path) -> Result<Config, String> {
     Ok(c)
 }
 
-fn parse_size(text: &str) -> Result<Option<(u32, u32)>, String> {
+pub fn parse_size(text: &str) -> Result<Option<(u32, u32)>, String> {
     if text.eq_ignore_ascii_case("screen") {
         return Ok(None);
     }
@@ -375,6 +457,7 @@ mod tests {
         c.stretch = false;
         c.monitor = "6c1e-5b09-4352".into();
         c.hevc = true;
+        c.discord_hevc = true;
         c.drive = true;
         c.mouse = false;
         c.pc_volume = 150;
@@ -385,7 +468,12 @@ mod tests {
         c.mic_volume = 250;
         c.pc_sound = false;
         c.game_only = true;
-        c.mic_file = true;
+        c.apart = Apart::Tracks;
+        c.discord_sound = true;
+        c.discord_volume = 150;
+        c.discord_status = false;
+        c.boost = false;
+        c.quality = 23;
         c.own_volume = 35;
         c.mic_device = "{0.0.1.00000000}.{22e123ab-b54f}".into();
         c.output_device = "{0.0.0.00000000}.{33e123ab-b54f}".into();
@@ -419,6 +507,24 @@ mod tests {
         load(&own, false).unwrap();
         assert_eq!(std::fs::read_to_string(&normal).unwrap(), "customProcName=false\r\n");
         let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn a_new_copy_finds_the_clips_of_the_old_one() {
+        let base = std::env::temp_dir().join(format!("crust-bring-{}", std::process::id()));
+        let (old, new) = (base.join("old"), base.join("new"));
+        std::fs::create_dir_all(&new).unwrap();
+        bring(&old, &file(&new));
+        assert!(!file(&new).exists(), "no Crust there any more");
+        std::fs::create_dir_all(old.join("Recordings")).unwrap();
+        save(&file(&old), &Config { fps: 45, ..defaults(&old) }).unwrap();
+        bring(&old, &file(&new));
+        let c = load(&file(&new), false).unwrap();
+        assert_eq!((c.fps, c.output), (45, old.join("Recordings")));
+        save(&file(&new), &Config { fps: 30, ..defaults(&new) }).unwrap();
+        bring(&old, &file(&new));
+        assert_eq!(load(&file(&new), false).unwrap().fps, 30, "its own settings stay");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

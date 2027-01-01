@@ -41,6 +41,22 @@ pub fn available(chip: bool, hevc: bool) -> Result<Vec<IMFActivate>> {
     }
 }
 
+/// Whether Windows can open HEVC videos. That needs an app from its store, which some PCs come without, also when their
+/// graphics card can make and play them.
+pub fn opens_hevc() -> bool {
+    let input = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_HEVC };
+    let (mut found, mut count) = (std::ptr::null_mut(), 0);
+    unsafe {
+        // When Windows can't tell, nothing is held back.
+        if MFTEnumEx(MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_ALL, Some(&input), None, &mut found, &mut count).is_err() {
+            return true;
+        }
+        drop((0..count as usize).filter_map(|i| std::ptr::read(found.add(i))).collect::<Vec<IMFActivate>>());
+        CoTaskMemFree(Some(found as _));
+    }
+    count > 0
+}
+
 fn name(encoder: &IMFActivate) -> String {
     let mut text = [0u16; 128];
     let _ = unsafe { encoder.GetString(&MFT_FRIENDLY_NAME_Attribute, &mut text, None) };
@@ -56,6 +72,8 @@ pub struct Settings {
     pub bitrate: u32,
     /// Used if the PC has a chip for it.
     pub hevc: bool,
+    /// See `Config::quality`.
+    pub quality: u32,
 }
 
 /// Recording, on whatever this PC has.
@@ -124,7 +142,7 @@ impl Encoder {
             }
             let bitrate = if hevc { settings.bitrate / 3 * 2 } else { settings.bitrate };
             if chip && DIRECT.load(Ordering::Relaxed) && std::env::var_os("CRUST_USE_CPU").is_none() {
-                match Live::new(device, [settings.width, settings.height], settings.fps, bitrate, hevc) {
+                match Live::new(device, [settings.width, settings.height], settings.fps, bitrate, hevc, settings.quality) {
                     Ok(live) => return Ok(Encoder { way: Way::Direct(live), hevc, bitrate }),
                     // Other errors only mean that there is no NVIDIA card.
                     Err(e) if e.code() == E_FAIL => crate::log(&format!("{} Using Windows' way.", e.message())),
@@ -136,6 +154,10 @@ impl Encoder {
                     Ok(w) => {
                         if settings.hevc && !hevc {
                             crate::log("No HEVC encoder chip available. Using H.264.");
+                        }
+                        if settings.quality > 0 {
+                            // shortcut: Windows' encoders keep no limit with it, so they need a test on AMD and Intel first.
+                            crate::log("Constant quality only works with the NVIDIA encoder. Using the bit rate.");
                         }
                         if !chip {
                             crate::log("No video encoder chip available. Encoding on the CPU.");
@@ -179,7 +201,7 @@ impl Encoder {
 
 impl Windows {
     fn open(activate: &IMFActivate, chip: bool, device: &ID3D11Device, settings: Settings) -> Result<Self> {
-        let Settings { width, height, fps, hevc, bitrate } = settings;
+        let Settings { width, height, fps, hevc, bitrate, .. } = settings;
         unsafe {
             let transform: IMFTransform = activate.ActivateObject()?;
             let (mut token, mut manager) = (0, None);
