@@ -5,7 +5,7 @@ use crate::mp4::set_video_attributes;
 use crate::nvidia::Live;
 use crate::video::Converter;
 use std::mem::ManuallyDrop;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::E_FAIL;
 use windows::Win32::Graphics::Direct3D11::*;
@@ -103,6 +103,15 @@ struct Windows {
 /// Off after a problem, in case it was the reason: not every driver may take the same picture twice.
 pub static REUSE: AtomicBool = AtomicBool::new(true);
 
+/// How far Crust has moved away from video chips that take a few frames and never give one back: 1 tries again without
+/// `DIRECT` and `REUSE`, 2 leaves out HEVC, and 3 uses the CPU. Until Crust is opened again.
+static STUCK: AtomicU32 = AtomicU32::new(0);
+
+/// A chip that can't make HEVC may still make H.264.
+fn next_step(step: u32, hevc: bool) -> u32 {
+    if step == 1 && !hevc { 3 } else { step + 1 }
+}
+
 /// Where a sample keeps the one whose texture it uses.
 const KEPT: GUID = GUID::from_u128(0x3d1f6a52_8c0e_4b7e_9a41_6e2b5c70d918);
 
@@ -138,6 +147,10 @@ impl Encoder {
         // A PC with two graphics cards lists both, and only one fits our device.
         for (chip, hevc) in [(true, true), (true, false), (false, false)] {
             if hevc && !settings.hevc {
+                continue;
+            }
+            let stuck = STUCK.load(Ordering::Relaxed);
+            if chip && (stuck > 2 || hevc && stuck > 1) {
                 continue;
             }
             let bitrate = if hevc { settings.bitrate / 3 * 2 } else { settings.bitrate };
@@ -179,6 +192,22 @@ impl Encoder {
     /// Whether a chip does the work, and not the CPU.
     pub fn is_chip(&self) -> bool {
         !matches!(self.way, Way::Windows(Windows { kind: Kind::Cpu(_), .. }))
+    }
+
+    /// After a chip gave nothing back for a while: the next recording does it another way. An error when that is the CPU,
+    /// because the user should know what it costs.
+    pub fn give_up(&self) -> Result<()> {
+        if !self.is_chip() {
+            return Ok(());
+        }
+        DIRECT.store(false, Ordering::Relaxed);
+        REUSE.store(false, Ordering::Relaxed);
+        let step = next_step(STUCK.load(Ordering::Relaxed), self.hevc);
+        STUCK.store(step, Ordering::Relaxed);
+        if step > 2 {
+            return Err(Error::new(E_FAIL, "The video chip doesn't answer. Recording with the CPU now, which can cost FPS. A new graphics driver may help."));
+        }
+        Ok(())
     }
 
     /// Hands over every finished frame, without waiting for more.
@@ -494,4 +523,10 @@ impl Drop for Windows {
             let _ = self.activate.ShutdownObject();
         }
     }
+}
+
+#[test]
+fn leaves_a_stuck_chip_in_steps() {
+    assert_eq!([next_step(0, true), next_step(1, true), next_step(2, false)], [1, 2, 3]);
+    assert_eq!([next_step(0, false), next_step(1, false)], [1, 3]);
 }

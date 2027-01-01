@@ -412,8 +412,13 @@ fn start_com() {
     let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
 }
 
-fn open(target: &std::path::Path) {
-    unsafe { ShellExecuteW(None, w!("open"), &HSTRING::from(target), None, None, SW_SHOWNORMAL) };
+/// Returns whether Windows could open it.
+fn open(target: &std::path::Path) -> bool {
+    let result = unsafe { ShellExecuteW(None, w!("open"), &HSTRING::from(target), None, None, SW_SHOWNORMAL) }.0 as usize;
+    if result <= 32 {
+        log(&format!("Windows could not open something (error {result})"));
+    }
+    result > 32
 }
 
 fn menu_command(window: HWND) -> usize {
@@ -557,10 +562,12 @@ fn open_settings() {
     }
 }
 
-/// Starts another process of this app.
+/// Starts another process of this app. Without the input and output of a terminal, which may be closed by now: nothing
+/// would start then.
 fn start_again(arguments: &[&str]) -> std::result::Result<(), String> {
     let app = own_path().map_err(|e| e.to_string())?;
-    std::process::Command::new(app).args(arguments).spawn().map(|_| ()).map_err(|e| e.to_string())
+    let nothing = std::process::Stdio::null;
+    std::process::Command::new(app).args(arguments).stdin(nothing()).stdout(nothing()).stderr(nothing()).spawn().map(|_| ()).map_err(|e| e.to_string())
 }
 
 /// Tells about a new version at every start, and once a day while it keeps running. Never during a game.

@@ -294,7 +294,8 @@ unsafe fn animate(dc: HDC, picture: &Picture, click: Option<PathBuf>) -> Result<
             while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
                 DispatchMessageW(&message);
                 if let (WM_LBUTTONUP, Some(clip)) = (message.message, &click) {
-                    let _ = std::process::Command::new("explorer").raw_arg(format!("/select,\"{}\"", clip.display())).spawn();
+                    let (explorer, nothing) = (format!("/select,\"{}\"", clip.display()), std::process::Stdio::null);
+                    let _ = std::process::Command::new("explorer").raw_arg(explorer).stdin(nothing()).stdout(nothing()).stderr(nothing()).spawn();
                     let _ = DestroyWindow(window);
                 }
             }
