@@ -13,7 +13,8 @@
 <br>
 <table align="center">
   <tr><th>Version</th><th>Date</th><th>Download</th></tr>
-  <tr><td>1.0.7 (newest)</td><td>Jan 1, 2027</td><td><a href="https://github.com/kleo6647/Crust/releases/download/v1.0.7/Crust.exe">Crust.exe</a></td></tr>
+  <tr><td>1.0.8 (newest)</td><td>Jan 1, 2027</td><td><a href="https://github.com/kleo6647/Crust/releases/download/v1.0.8/Crust.exe">Crust.exe</a></td></tr>
+  <tr><td>1.0.7</td><td>Jan 1, 2027</td><td><a href="https://github.com/kleo6647/Crust/releases/download/v1.0.7/Crust.exe">Crust.exe</a></td></tr>
   <tr><td>1.0.6</td><td>Jan 1, 2027</td><td><a href="https://github.com/kleo6647/Crust/releases/download/v1.0.6/Crust.exe">Crust.exe</a></td></tr>
   <tr><td>1.0.5</td><td>Jan 1, 2027</td><td><a href="https://github.com/kleo6647/Crust/releases/download/v1.0.5/Crust.exe">Crust.exe</a></td></tr>
   <tr><td>1.0.4</td><td>Jan 1, 2027</td><td><a href="https://github.com/kleo6647/Crust/releases/download/v1.0.4/Crust.exe">Crust.exe</a></td></tr>
