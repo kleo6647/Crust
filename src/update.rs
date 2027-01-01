@@ -126,7 +126,7 @@ pub fn fetch(release: &Release) -> Result<(), String> {
     if sha256(&data) != release.sha256 {
         return Err("The download is damaged".into());
     }
-    let app = std::env::current_exe().map_err(|e| e.to_string())?;
+    let app = crate::own_path().map_err(|e| e.to_string())?;
     std::fs::write(new_and_old(&app).0, data).map_err(|e| e.to_string())
 }
 
@@ -141,19 +141,19 @@ fn swap(app: &Path) -> std::io::Result<()> {
 
 /// Puts the fetched app in the place of this one. It is used from the next start on.
 pub fn install() -> Result<(), String> {
-    std::env::current_exe().and_then(|app| swap(&app)).map_err(|e| e.to_string())
+    crate::own_path().and_then(|app| swap(&app)).map_err(|e| e.to_string())
 }
 
 /// Goes back to this app, for when the new one does not start.
 pub fn undo() {
-    if let Ok(app) = std::env::current_exe() {
+    if let Ok(app) = crate::own_path() {
         let _ = std::fs::rename(new_and_old(&app).1, &app);
     }
 }
 
 /// Deletes the version before this one, which may take a moment to end.
 pub fn clean_up() {
-    let Ok(app) = std::env::current_exe() else { return };
+    let Ok(app) = crate::own_path() else { return };
     let (_, old) = new_and_old(&app);
     for _ in 0..60 {
         if !old.exists() || std::fs::remove_file(&old).is_ok() {

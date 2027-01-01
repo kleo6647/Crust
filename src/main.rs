@@ -48,7 +48,7 @@ use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::{HOT_KEY_MODIFIERS, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{HSTRING, PCWSTR, Result, w};
+use windows::core::{HSTRING, PCWSTR, PWSTR, Result, w};
 
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_NOTICE: u32 = WM_APP + 2;
@@ -96,8 +96,20 @@ pub fn now() -> i64 {
     }
 }
 
+/// Where this app is now. It can be moved to another folder while it runs, and Rust only knows where it was started.
+pub fn own_path() -> std::io::Result<PathBuf> {
+    let started = std::env::current_exe()?;
+    // Also after an update: the new app is there then, and this one has another name.
+    if started.exists() {
+        return Ok(started);
+    }
+    let (mut name, mut length) = ([0; 1024], 1024);
+    unsafe { QueryFullProcessImageNameW(GetCurrentProcess(), PROCESS_NAME_WIN32, PWSTR(name.as_mut_ptr()), &mut length)? };
+    Ok(String::from_utf16_lossy(&name[..length as usize]).into())
+}
+
 fn app_folder() -> PathBuf {
-    std::env::current_exe().ok().and_then(|p| p.parent().map(Into::into)).unwrap_or_default()
+    own_path().ok().and_then(|p| p.parent().map(Into::into)).unwrap_or_default()
 }
 
 /// Appends to log.txt next to the app, with the time.
@@ -498,7 +510,7 @@ fn open_settings() {
 
 /// Starts another process of this app.
 fn start_again(arguments: &[&str]) -> std::result::Result<(), String> {
-    let app = std::env::current_exe().map_err(|e| e.to_string())?;
+    let app = own_path().map_err(|e| e.to_string())?;
     std::process::Command::new(app).args(arguments).spawn().map(|_| ()).map_err(|e| e.to_string())
 }
 
@@ -569,7 +581,7 @@ fn set_autostart(on: bool, turned_on: bool) {
     unsafe {
         if !on {
             let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, key, name);
-        } else if let Ok(app) = std::env::current_exe() {
+        } else if let Ok(app) = own_path() {
             let command = HSTRING::from(format!("\"{}\" {}", app.display(), if turned_on { "on" } else { "off" }));
             let bytes = (command.len() + 1) as u32 * 2;
             if RegSetKeyValueW(HKEY_CURRENT_USER, key, name, REG_SZ.0, Some(command.as_ptr() as _), bytes).is_err() {
