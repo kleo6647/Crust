@@ -61,6 +61,8 @@ pub struct Config {
     pub output: PathBuf,
     /// Clips made without a game go in a folder of their own, like those of a game.
     pub desktop_folder: bool,
+    /// Allows manually uploading a selected clip to Litterbox for 24 hours.
+    pub sharing: bool,
     /// How big the settings window is. The window itself keeps it inside the screen.
     pub window_size: (u32, u32),
 }
@@ -161,6 +163,7 @@ fn defaults(base: &Path) -> Config {
         auto_on_off: false,
         output: base.join("Recordings"),
         desktop_folder: false,
+        sharing: false,
         window_size: (620, 684),
     }
 }
@@ -176,7 +179,7 @@ fn to_text(c: &Config, base: &Path) -> String {
     format!(
         "# Written by the settings window. Right-click the Crust icon near the clock, then Settings.\n\
          replay_seconds = {}\nbitrate_mbps = {}\nfps = {}\nmonitor = {}\nvideo_size = {size}\nstretch = {}\nhevc = {}\nmouse = {}\nreplay_in = {}\npc_sound = {}\ngame_sound_only = {}\noutput_device = {}\npc_volume = {}\nmic = {}\nmic_muted = {}\nmic_volume = {}\nmic_device = {}\nmic_own_file = {}\ncrust_volume = {}\n\
-         save_replay_key = {}\nrecord_key = {}\non_off_key = {}\ndiscord_copy_key = {}\nmic_key = {}\nscreenshot_key = {}\nstart_with_windows = {}\nstart_turned_on = {}\nauto_on_off = {}\noutput_folder = {}\ndesktop_folder = {}\nsettings_window_size = {}x{}\n",
+         save_replay_key = {}\nrecord_key = {}\non_off_key = {}\ndiscord_copy_key = {}\nmic_key = {}\nscreenshot_key = {}\nstart_with_windows = {}\nstart_turned_on = {}\nauto_on_off = {}\noutput_folder = {}\ndesktop_folder = {}\ntemporary_sharing = {}\nsettings_window_size = {}x{}\n",
         c.replay_seconds,
         c.bitrate_mbps,
         c.fps,
@@ -206,6 +209,7 @@ fn to_text(c: &Config, base: &Path) -> String {
         if c.auto_on_off { "on" } else { "off" },
         output.display(),
         if c.desktop_folder { "on" } else { "off" },
+        if c.sharing { "on" } else { "off" },
         c.window_size.0,
         c.window_size.1
     )
@@ -267,6 +271,7 @@ fn parse(text: &str, base: &Path) -> Result<Config, String> {
             "start_with_windows" => c.autostart = switch()?,
             "start_turned_on" => c.autostart_on = switch()?,
             "desktop_folder" => c.desktop_folder = switch()?,
+            "temporary_sharing" => c.sharing = switch()?,
             "auto_on_off" => c.auto_on_off = switch()?,
             "output_folder" if !value.is_empty() => c.output = base.join(value),
             "settings_window_size" => {
@@ -352,6 +357,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn temporary_sharing_is_opt_in_for_existing_settings() {
+        let base = Path::new("X:\\app");
+        assert!(!parse("replay_seconds = 60", base).unwrap().sharing);
+        assert!(parse("temporary_sharing = on", base).unwrap().sharing);
+        assert!(!parse("temporary_sharing = off", base).unwrap().sharing);
+        assert!(parse("temporary_sharing = automatic", base).is_err());
+    }
+
+    #[test]
     fn saved_settings_read_back_the_same() {
         let base = Path::new("X:\\app");
         let mut c = defaults(base);
@@ -365,6 +379,7 @@ mod tests {
         c.pc_volume = 150;
         c.autostart_on = true;
         c.desktop_folder = true;
+        c.sharing = true;
         c.mic = true;
         c.mic_muted = true;
         c.mic_volume = 250;

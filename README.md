@@ -24,7 +24,7 @@
 
 <br>
 
-One small file, no account, no ads, no watermark, and it only goes online to look for a new version.
+One small file, no account, no ads, no watermark. It goes online to look for a new version, and to upload a clip only when you choose to share one.
 
 **Lighter on RAM and CPU than NVIDIA's instant replay, Medal and Outplayed**, going by [these numbers](#compared-with-other-recorders).
 
@@ -79,6 +79,7 @@ To remove Crust, turn off *Start with Windows* in the settings, quit it and dele
 - **Trim** a clip on the Clips page. It saves a new clip in seconds and keeps the quality, because the video is not converted again
 - **Separate sound files** of the game and your microphone for editing, if you want them
 - **Copy for Discord**: one key makes a copy of the last clip that is under 20 MB. Paste it into a chat with Ctrl+V.
+- **Temporary sharing**: optionally upload a clip you choose to free Litterbox hosting for 24 hours, and copy its link. No account needed.
 - **Sorted by game**, each in its own folder, and one for desktop clips if you want it
 - **All your clips in one place**: watch, trim, copy or delete them right in the app. Deleted clips are gone for good, they do not go to the Recycle Bin.
 - **Optimize**: one button that quits Medal, OBS and Overwolf (Outplayed) when they run next to Crust
@@ -87,6 +88,18 @@ To remove Crust, turn off *Start with Windows* in the settings, quit it and dele
 - **Your own mix**: set how loud the game and your microphone are
 - **With or without the mouse** in the video
 - **Stretched resolutions** fill the whole video, the way you see them
+
+## Temporary clip sharing
+
+1. Open **Settings**, turn on **Enable clip uploads** under **Temporary sharing**, and click **Save**. It is off by default.
+2. Open **Clips** and click the upload arrow in the upper-right corner of the clip you want to share.
+3. When the upload finishes, its link is copied to the clipboard. Paste it into your chat or browser. Clicking the arrow again copies the same link while it is valid.
+
+Uploads use [Litterbox](https://litterbox.catbox.moe/), a free host with no account, and request deletion after **24 hours**. Its limit is **1 GB per clip**; trim a larger recording first. Only the selected MP4 is uploaded, including the audio already in that video. Screenshots and separate audio files are not uploaded.
+
+**Anyone with the link can view the clip.** Your original stays on your PC. A `.share.txt` file beside it keeps the link and expiry information. Deleting your local clip or switching sharing off does not remove a hosted copy; it expires through Litterbox. Switching sharing off prevents new uploads, and an upload already running can finish. Hosting availability and expiry are controlled by Litterbox; see its [API documentation](https://litterbox.catbox.moe/tools.php) and [terms](https://catbox.moe/legal.php).
+
+Uploads run in a separate helper process, one at a time. A failed upload leaves your local clip intact and can be retried. No clip is uploaded automatically.
 
 ## Hotkeys
 
