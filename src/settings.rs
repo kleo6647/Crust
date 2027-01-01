@@ -2,9 +2,10 @@
 
 use crate::audio::MUTED;
 use crate::buffer::SECOND;
-use crate::config::{self, Config, Hotkey};
+use crate::config::{self, ACTIVE, Apart, Config, GAME, Hotkey};
 use crate::others::{self, Others};
 use crate::screens;
+use crate::status;
 use crate::trim::{self, End, Trimmer};
 use crate::update::{self, Release};
 use std::cell::{Cell, RefCell};
@@ -76,22 +77,24 @@ const INSET: i32 = 14;
 /// Rows that belong together: their title, and where the first one starts and each one ends.
 type Group = (&'static str, &'static [i32]);
 /// Every page: its name and its groups.
-const PAGES: [(&str, &[Group]); 6] = [
+const PAGES: [(&str, &[Group]); 7] = [
     ("Recording", &[("Instant replay", &[84, 162, 202]), ("Display", &[236, 276, 316, 356]), ("Quality", &[390, 452, 492, 532, 572, 612])]),
     ("Clips", &[]),
-    ("Audio", &[("PC", &[84, 124, 164, 226]), ("Microphone", &[260, 300, 362, 402, 442]), ("Crust", &[476, 538])]),
+    ("Screenshots", &[]),
+    ("Audio", &[("PC", &[84, 124, 164, 226, 288]), ("Microphone", &[322, 362, 424, 464, 504]), ("Crust", &[538, 600])]),
     ("Hotkeys", &[("Clips", &[84, 124, 164, 204, 244]), ("On and off", &[278, 318, 358])]),
-    ("Settings", &[("Start", &[84, 124, 164]), ("Files", &[198, 238, 278]), ("Performance", &[312, 352]), ("Update", &[386, 426])]),
+    ("Settings", &[("Start", &[84, 124, 164]), ("Files", &[198, 238, 278]), ("Discord", &[312, 352, 392]), ("Performance", &[426, 466, 506]), ("Update", &[540, 580])]),
     ("Help", &[("Found a problem?", &[84, 124, 164]), ("Support", &[198, 238, 278])]),
 ];
 const RECORDING: usize = 0;
 const CLIPS: usize = 1;
-const SOUND: usize = 2;
-const HOTKEYS: usize = 3;
-const APP: usize = 4;
-const HELP: usize = 5;
+const SCREENSHOTS: usize = 2;
+const SOUND: usize = 3;
+const HOTKEYS: usize = 4;
+const APP: usize = 5;
+const HELP: usize = 6;
 /// Controls with this are on every page.
-const ALL: usize = 6;
+const ALL: usize = 7;
 /// The narrowest a clip's card gets, the space between two and the room under the picture.
 const CARD: i32 = 170;
 const GAP: i32 = 14;
@@ -115,11 +118,18 @@ const BITRATES: std::ops::RangeInclusive<u32> = 1..=150;
 const QUALITIES: [(u32, &str); 5] =
     [(5, "Very low"), (10, "Low"), (20, "Medium"), (28, "High"), (50, "Very high")];
 const STORAGES: [&str; 2] = ["RAM", "Drive"];
-const PC_SOUNDS: [&str; 3] = ["Everything", "Game only", "Off"];
+/// The first one is H.264, the second HEVC.
+const DISCORD_FORMATS: [&str; 2] = ["H.264 (plays everywhere)", "HEVC (sharper)"];
+const PC_SOUNDS: [&str; 4] = ["Everything", "Game + Discord", "Game only", "Off"];
+/// How good every picture has to look. Lower is better.
+const CONSTANT: [(u32, &str); 3] = [(28, "Constant, small"), (23, "Constant"), (19, "Constant, sharp")];
+const SEPARATE: [(Apart, &str); 3] = [(Apart::No, "Off"), (Apart::Files, "Sound files"), (Apart::Tracks, "Extra tracks")];
+/// In the list of sizes, where the user types one.
+const CUSTOM: &str = "Custom...";
 const RATES: [u32; 6] = [30, 50, 60, 120, 144, 240];
 /// None is the game's own size.
-const SIZES: [Option<(u32, u32)>; 5] =
-    [None, Some((1280, 720)), Some((1920, 1080)), Some((2560, 1440)), Some((3840, 2160))];
+const SIZES: [Option<(u32, u32)>; 6] =
+    [None, Some((1280, 720)), Some((1600, 900)), Some((1920, 1080)), Some((2560, 1440)), Some((3840, 2160))];
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Item {
@@ -141,6 +151,7 @@ enum Item {
     PcSound,
     PcDevice,
     PcVolume,
+    DiscordVolume,
     Mic,
     MicDevice,
     MicVolume,
@@ -156,6 +167,9 @@ enum Item {
     Auto,
     Browse,
     DesktopFolder,
+    DiscordFormat,
+    Status,
+    Boost,
     Storage,
     /// Closes other recorders.
     Recorders,
@@ -200,13 +214,14 @@ enum Item {
 use Item::*;
 
 /// Every control, its page and its clickable area (left, top, right, bottom), in Tab order.
-const ITEMS: [(Item, usize, [i32; 4]); 47] = [
+const ITEMS: [(Item, usize, [i32; 4]); 52] = [
     (Page(RECORDING), ALL, [10, 64, 158, 100]),
     (Page(CLIPS), ALL, [10, 102, 158, 138]),
-    (Page(SOUND), ALL, [10, 140, 158, 176]),
-    (Page(HOTKEYS), ALL, [10, 178, 158, 214]),
-    (Page(APP), ALL, [10, 216, 158, 252]),
-    (Page(HELP), ALL, [10, 254, 158, 290]),
+    (Page(SCREENSHOTS), ALL, [10, 140, 158, 176]),
+    (Page(SOUND), ALL, [10, 178, 158, 214]),
+    (Page(HOTKEYS), ALL, [10, 216, 158, 252]),
+    (Page(APP), ALL, [10, 254, 158, 290]),
+    (Page(HELP), ALL, [10, 292, 158, 328]),
     (Length, RECORDING, [206, 136, 586, 160]),
     (Storage, RECORDING, [426, 168, 586, 196]),
     (Monitor, RECORDING, [316, 242, 586, 270]),
@@ -220,11 +235,12 @@ const ITEMS: [(Item, usize, [i32; 4]); 47] = [
     (PcSound, SOUND, [426, 90, 586, 118]),
     (PcDevice, SOUND, [316, 130, 586, 158]),
     (PcVolume, SOUND, [206, 198, 586, 222]),
-    (MicDevice, SOUND, [316, 266, 586, 294]),
-    (MicVolume, SOUND, [206, 334, 586, 358]),
-    (Mic, SOUND, [550, 368, 586, 396]),
-    (MicFile, SOUND, [550, 408, 586, 436]),
-    (OwnVolume, SOUND, [206, 510, 586, 534]),
+    (DiscordVolume, SOUND, [206, 260, 586, 284]),
+    (MicDevice, SOUND, [316, 328, 586, 356]),
+    (MicVolume, SOUND, [206, 396, 586, 420]),
+    (Mic, SOUND, [550, 430, 586, 458]),
+    (MicFile, SOUND, [426, 470, 586, 498]),
+    (OwnVolume, SOUND, [206, 572, 586, 596]),
     (SaveKey, HOTKEYS, [446, 90, 586, 118]),
     (RecordKey, HOTKEYS, [446, 130, 586, 158]),
     (ShotKey, HOTKEYS, [446, 170, 586, 198]),
@@ -235,8 +251,11 @@ const ITEMS: [(Item, usize, [i32; 4]); 47] = [
     (Auto, APP, [550, 130, 586, 158]),
     (Browse, APP, [316, 204, 586, 232]),
     (DesktopFolder, APP, [550, 244, 586, 272]),
-    (Recorders, APP, [446, 318, 586, 346]),
-    (Update, APP, [446, 392, 586, 420]),
+    (DiscordFormat, APP, [366, 318, 586, 346]),
+    (Status, APP, [550, 358, 586, 386]),
+    (Recorders, APP, [446, 432, 586, 460]),
+    (Boost, APP, [550, 472, 586, 500]),
+    (Update, APP, [446, 546, 586, 574]),
     (Report, HELP, [446, 90, 586, 118]),
     (Log, HELP, [446, 130, 586, 158]),
     (Discord, HELP, [446, 204, 586, 232]),
@@ -255,21 +274,25 @@ fn about(item: Item) -> Option<&'static str> {
     Some(match item {
         Length => "How much of your game is saved when you press the save key. Longer takes more room.",
         Bitrate => "Higher looks sharper, but makes bigger files and takes more room.",
-        Quality => "Quick choices for the bit rate above.",
-        Monitor => "The monitor that is recorded. Main monitor is the one chosen in Windows.",
-        Resolution => "The size of the video. In-game keeps the size your game runs at.",
+        Quality => "Quick choices for the bit rate above. Constant gives every picture the same quality, so calm scenes take less room. It needs an NVIDIA card.",
+        Monitor => "The monitor that is recorded. Main monitor is the one chosen in Windows. Only the game's window leaves out everything else, and records nothing without a game.",
+        Resolution => "The size of the video. In-game keeps the size your game runs at. Custom lets you type one.",
         Rate => "How smooth the video is, in pictures a second. 60 is good for most games. Higher is heavier for your PC.",
         Stretch => "Stretches the picture over the whole video, so there are no black bars.",
         Hevc => "Files are about a third smaller. Some players and editors can't open them.",
         Mouse => "Shows the mouse in your clips. Turn it off if the mouse disappears in an old game.",
         PcVolume => "How loud the game and other apps are in your clips. What you hear stays the same.",
         DesktopFolder => "Puts clips made without a game in a folder named Desktop, instead of loose between your game folders.",
+        DiscordFormat => "H.264 plays for almost everyone. HEVC looks sharper, but some of your friends may see no video or a frozen picture.",
+        DiscordVolume => "How loud your friends are in your clips, with Game + Discord.",
+        Status => "Your Discord profile shows which game you play and that Crust is on, with a picture of the game if Discord has one. Only while you play.",
+        Boost => "When your PC can't keep up, Crust goes before other apps, so videos skip less. Off leaves more for your game.",
         PcSound => "Game only leaves Discord and music out of your clips while a game is open. Off records just your microphone, if that is on. You still hear everything yourself.",
         Mic => "Adds your voice to your clips.",
         PcDevice => "The speakers or headset whose sound is recorded. With Game only, it doesn't matter while a game is open.",
         MicDevice => "The microphone that is recorded.",
         MicVolume => "How loud your voice is in your clips.",
-        MicFile => "Also saves your voice and the game as two sound files next to the clip, for editing.",
+        MicFile => "Also saves your voice and the game apart, for editing: as two files next to the clip, or as extra tracks inside it. Players still play everything together.",
         OwnVolume => "How loud Crust's own sounds are, like the one for a saved replay. They play when you let go.",
         RecordKey => "Records everything from the first press until you press it again.",
         SaveKey => "Saves what just happened, as far back as the replay length.",
@@ -299,6 +322,8 @@ struct Layout {
     scroll: i32,
     /// Whether there is something to show under the settings: Save and Cancel, or an error.
     footer: bool,
+    /// Whether it is the page with screenshots, whose name is longer.
+    shots: bool,
     /// Where the ends of the clip that is being trimmed are, from 0 to 1.
     cut: (f32, f32),
 }
@@ -349,9 +374,10 @@ impl Layout {
         let [l, t, r, b] = ITEMS.iter().find(|(i, ..)| *i == item).unwrap().2;
         match item {
             Page(_) => [l, t, r, b],
+            Games if self.shots => [l + 58, t, r + dx, b],
             Save | Cancel => [l + dx, t + dy, r + dx, b + dy],
             // These get wider.
-            Length | Bitrate | Monitor | PcDevice | MicDevice | MicVolume | PcVolume | OwnVolume | Browse | Games => [l, t, r + dx, b],
+            Length | Bitrate | Monitor | PcDevice | MicDevice | MicVolume | PcVolume | OwnVolume | Browse | Games | DiscordVolume => [l, t, r + dx, b],
             _ => [l + dx, t, r + dx, b],
         }
     }
@@ -362,7 +388,7 @@ impl Layout {
         match item {
             // There is a note in between.
             Length => [l, t - 42, r - 80, t - 22],
-            Bitrate | MicVolume | PcVolume | OwnVolume => [l, t - 24, r - 80, t - 4],
+            Bitrate | MicVolume | PcVolume | DiscordVolume | OwnVolume => [l, t - 24, r - 80, t - 4],
             _ => [LEFT + INSET, t, l - 4, b],
         }
     }
@@ -429,12 +455,23 @@ impl Draft {
         // Their names are their ids.
         let named = |names: Vec<String>| (names.into_iter().map(|n| (n.clone(), n)).collect(), self.label(item));
         let (first, list, current) = match item {
-            Quality => return named(QUALITIES.map(|q| q.1.into()).into()),
-            Resolution => return named(sizes(screens::size(&c.monitor)).into_iter().map(size_name).collect()),
+            Quality => return named(QUALITIES.iter().chain(&CONSTANT).map(|q| q.1.into()).collect()),
+            Resolution => {
+                let all = sizes(screens::size(&c.monitor)).into_iter().map(size_name).chain([CUSTOM.into()]);
+                let (all, now) = named(all.collect());
+                let known = all.iter().any(|(id, _): &(String, String)| *id == now);
+                return (all, if known { now } else { CUSTOM.into() });
+            }
+            MicFile => return named(SEPARATE.map(|s| s.1.into()).into()),
             Storage => return named(STORAGES.map(String::from).into()),
+            DiscordFormat => return named(DISCORD_FORMATS.map(String::from).into()),
             PcSound => return named(PC_SOUNDS.map(String::from).into()),
             Rate => return (RATES.map(|n| (n.to_string(), format!("{n} FPS"))).into(), c.fps.to_string()),
-            Monitor => ("Main monitor", &self.monitors, &c.monitor),
+            Monitor => {
+                let games = [(ACTIVE, "Monitor of the game"), (GAME, "Only the game's window")];
+                let all = [("", "Main monitor")].into_iter().chain(games).map(|(id, name)| (id.into(), name.into()));
+                return (all.chain(self.monitors.iter().cloned()).collect(), c.monitor.clone());
+            }
             PcDevice => ("Windows default", &self.outputs, &c.output_device),
             _ => ("Windows default", &self.microphones, &c.mic_device),
         };
@@ -446,13 +483,18 @@ impl Draft {
     fn choose(&mut self, item: Item, id: &str) {
         match item {
             Rate => self.config.fps = id.parse().unwrap_or(self.config.fps),
-            Quality => self.config.bitrate_mbps = QUALITIES.iter().find(|q| q.1 == id).map_or(self.config.bitrate_mbps, |q| q.0),
+            Quality => {
+                self.config.quality = CONSTANT.iter().find(|q| q.1 == id).map_or(0, |q| q.0);
+                self.config.bitrate_mbps = QUALITIES.iter().find(|q| q.1 == id).map_or(self.config.bitrate_mbps, |q| q.0);
+            }
+            MicFile => self.config.apart = SEPARATE.iter().find(|s| s.1 == id).map_or(self.config.apart, |s| s.0),
             Resolution => {
                 let all = sizes(screens::size(&self.config.monitor));
                 self.config.video_size = all.into_iter().find(|s| size_name(*s) == id).unwrap_or(self.config.video_size);
             }
             Storage => self.config.drive = id == STORAGES[1],
-            PcSound => (self.config.pc_sound, self.config.game_only) = (id != PC_SOUNDS[2], id == PC_SOUNDS[1]),
+            DiscordFormat => self.config.discord_hevc = id == DISCORD_FORMATS[1],
+            PcSound => set_pc_sound(&mut self.config, PC_SOUNDS.iter().position(|s| *s == id).unwrap_or(0)),
             Monitor => self.config.monitor = id.into(),
             PcDevice => self.config.output_device = id.into(),
             _ => self.config.mic_device = id.into(),
@@ -468,7 +510,7 @@ impl Draft {
                 c.replay_seconds = nudge(c.replay_seconds, 5).clamp(*config::SECONDS.start(), *config::SECONDS.end())
             }
             Bitrate => c.bitrate_mbps = nudge(c.bitrate_mbps, 1).clamp(*BITRATES.start(), *BITRATES.end()),
-            Quality => c.bitrate_mbps = next(&QUALITIES.map(|q| q.0), c.bitrate_mbps, up),
+            Quality => (c.bitrate_mbps, c.quality) = (next(&QUALITIES.map(|q| q.0), c.bitrate_mbps, up), 0),
             Rate => c.fps = next(&RATES, c.fps, up),
             Resolution => c.video_size = next(&sizes(screens::size(&c.monitor)), c.video_size, up),
             // The game's own size has nothing to stretch.
@@ -477,12 +519,18 @@ impl Draft {
             Mouse => c.mouse = !c.mouse,
             DesktopFolder => c.desktop_folder = !c.desktop_folder,
             Storage => c.drive = up,
+            DiscordFormat => c.discord_hevc = up,
             PcSound => {
-                let at = next(&[0, 1, 2], pc_sound(c), up);
-                (c.pc_sound, c.game_only) = (at < 2, at == 1);
+                let at = next(&[0, 1, 2, 3], pc_sound(c), up);
+                set_pc_sound(c, at);
             }
             Mic => c.mic = !c.mic,
-            MicFile if c.mic => c.mic_file = !c.mic_file,
+            MicFile if c.mic => c.apart = SEPARATE[next(&[0, 1, 2], c.apart as usize, up)].0,
+            Status if !status::APP.is_empty() => c.discord_status = !c.discord_status,
+            Boost => c.boost = !c.boost,
+            DiscordVolume if c.discord_heard() => {
+                c.discord_volume = nudge(c.discord_volume, 5).clamp(*config::PC_VOLUMES.start(), *config::PC_VOLUMES.end())
+            }
             OwnVolume => {
                 c.own_volume = nudge(c.own_volume, 5).clamp(*config::OWN_VOLUMES.start(), *config::OWN_VOLUMES.end())
             }
@@ -511,6 +559,7 @@ impl Draft {
             Bitrate => self.config.bitrate_mbps = value(BITRATES),
             MicVolume if self.config.mic => self.config.mic_volume = value(config::MIC_VOLUMES) / 5 * 5,
             PcVolume if self.config.pc_sound => self.config.pc_volume = value(config::PC_VOLUMES) / 5 * 5,
+            DiscordVolume if self.config.discord_heard() => self.config.discord_volume = value(config::PC_VOLUMES) / 5 * 5,
             OwnVolume => self.config.own_volume = value(config::OWN_VOLUMES) / 5 * 5,
             _ => {}
         }
@@ -522,6 +571,7 @@ impl Draft {
             Length => (self.config.replay_seconds, config::SECONDS),
             MicVolume => (self.config.mic_volume, config::MIC_VOLUMES),
             PcVolume => (self.config.pc_volume, config::PC_VOLUMES),
+            DiscordVolume => (self.config.discord_volume, config::PC_VOLUMES),
             OwnVolume => (self.config.own_volume, config::OWN_VOLUMES),
             _ => (self.config.bitrate_mbps, BITRATES),
         };
@@ -538,17 +588,23 @@ impl Draft {
             MicDevice if c.mic_device.is_empty() => "Windows default".into(),
             MicDevice => device_name(&self.microphones, &c.mic_device),
             Monitor if c.monitor.is_empty() => "Main monitor".into(),
+            Monitor if c.monitor == ACTIVE => "Monitor of the game".into(),
+            Monitor if c.monitor == GAME => "Only the game's window".into(),
             Monitor => device_name(&self.monitors, &c.monitor),
+            MicFile => SEPARATE[c.apart as usize].1.into(),
+            DiscordVolume => format!("{}%", c.discord_volume),
             MicVolume => format!("{}%", c.mic_volume),
             PcVolume => format!("{}%", c.pc_volume),
             OwnVolume if c.own_volume == 0 => "Off".into(),
             OwnVolume => format!("{}%", c.own_volume),
+            Quality if c.quality > 0 => CONSTANT.iter().find(|q| q.0 == c.quality).map_or(format!("Constant {}", c.quality), |q| q.1.into()),
             Quality => {
                 QUALITIES.iter().find(|q| q.0 == c.bitrate_mbps).map_or("Custom", |q| q.1).into()
             }
             Rate => format!("{} FPS", c.fps),
             PcSound => PC_SOUNDS[pc_sound(c)].into(),
             Storage => STORAGES[c.drive as usize].into(),
+            DiscordFormat => DISCORD_FORMATS[c.discord_hevc as usize].into(),
             Resolution => size_name(c.video_size),
             SaveKey => c.save_key.text.clone(),
             RecordKey => c.record_key.text.clone(),
@@ -574,7 +630,15 @@ fn device_name(list: &[(String, String)], id: &str) -> String {
 
 /// Which of the choices for the sound of the PC is set.
 fn pc_sound(c: &Config) -> usize {
-    if !c.pc_sound { 2 } else { c.game_only as usize }
+    match (c.pc_sound, c.game_only, c.discord_sound) {
+        (false, ..) => 3,
+        (_, false, _) => 0,
+        (.., discord) => if discord { 1 } else { 2 },
+    }
+}
+
+fn set_pc_sound(c: &mut Config, choice: usize) {
+    (c.pc_sound, c.game_only, c.discord_sound) = (choice < 3, choice == 1 || choice == 2, choice == 1);
 }
 
 /// Splits "VALORANT 2026-12-28 08-36-38" into the game and a friendly time. None for a renamed clip.
@@ -726,6 +790,8 @@ enum Closing {
 
 struct Form {
     window: HWND,
+    /// The size of the video while the user types it.
+    typed: RefCell<Option<String>>,
     /// The scale of the monitor it is on.
     dpi: Cell<i32>,
     /// The size in pixels.
@@ -868,6 +934,7 @@ pub fn open(
             focus: Cell::new(None),
             keyboard: Cell::new(false),
             dragging: Cell::new(None),
+            typed: RefCell::new(None),
             listening: Cell::new(None),
             clips: RefCell::default(),
             pictures: Pictures::default(),
@@ -1068,6 +1135,7 @@ impl Painter<'_> {
         let usable = match item {
             MicVolume => draft.config.mic,
             PcVolume => draft.config.pc_sound,
+            DiscordVolume => draft.config.discord_heard(),
             _ => true,
         };
         let (rgb, knob_rgb) = if usable { (TEXT, WHITE) } else { (DIM, DIM) };
@@ -1099,6 +1167,11 @@ impl Painter<'_> {
 
     fn dropdown_value(&self, item: Item, value: &str, usable: bool) {
         let [l, t, r, b] = self.at.area(item);
+        if let (Resolution, Some(typed)) = (item, &*self.form.typed.borrow()) {
+            self.round([l, t + 1, r, b - 1], 6, ACCENT, false);
+            let (text, rgb) = if typed.is_empty() { ("like 1440x1080".into(), DIM) } else { (format!("{typed}|"), WHITE) };
+            return self.text(&text, [l, t, r - 8, b], PLAIN, rgb, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        }
         let rgb = if usable { TEXT } else { DIM };
         self.text(value, [l, t, r - 20, b], PLAIN, rgb, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         let y = (t + b) / 2;
@@ -1263,6 +1336,7 @@ impl Painter<'_> {
         } else {
             let text = match () {
                 _ if view.failed => "This clip can't be opened. It may still be recording.",
+                _ if view.blind && !crate::encoder::opens_hevc() => "Windows can't show HEVC videos on this PC, but you can trim it.",
                 _ if view.blind => "Windows can't show this video, but you can trim it.",
                 _ => "Opening the clip",
             };
@@ -1323,7 +1397,9 @@ impl Painter<'_> {
         }
     }
 
+    /// The clips or the screenshots.
     fn clips(&self, draft: &Draft) {
+        let shots = self.at.shots;
         let clips = self.form.clips.borrow();
         let chosen = self.form.chosen.borrow();
         let today = unsafe { GetLocalTime() };
@@ -1349,7 +1425,7 @@ impl Painter<'_> {
                     self.round([l, t, r, below], 7, ACCENT, false);
                     self.lines(&[(x - 4, y), (x - 1, y + 3), (x + 4, y - 3)], WHITE);
                 }
-            } else if self.hover(Play(n)) {
+            } else if !shots && self.hover(Play(n)) {
                 let (x, y) = ((l + r) / 2, (t + below) / 2);
                 self.circle(x, y, 17, SIDE);
                 self.text("\u{E768}", [x - 16, y - 17, x + 18, y + 17], ICON, WHITE, CENTER);
@@ -1367,11 +1443,12 @@ impl Painter<'_> {
                 _ if delete => ("Delete", ERROR),
                 _ if delete_copy => ("Delete copy", ERROR),
                 _ if copy && has_copy => ("For Discord", ACCENT),
+                _ if copy && shots => ("Copy", ACCENT),
                 _ if copy => ("Copy for Discord", ACCENT),
                 _ => (time.as_str(), DIM),
             };
             let line = DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS;
-            let end = if chosen.is_some() { r } else if has_copy { r - 114 } else { r - 86 };
+            let end = if chosen.is_some() { r } else if shots { r - 58 } else if has_copy { r - 114 } else { r - 86 };
             self.text(name, [l, below + 5, end, below + 25], PLAIN, TEXT, line);
             self.text(small, [l, below + 25, end, below + 42], SMALL, rgb, line);
             if chosen.is_some() {
@@ -1387,14 +1464,16 @@ impl Painter<'_> {
                 self.lines(&[(x - 3, y - 3), (x + 3, y + 3)], rgb);
                 self.lines(&[(x + 3, y - 3), (x - 3, y + 3)], rgb);
             }
-            self.clip_icon(Trim(n), if cut { ACCENT } else { DIM });
+            if !shots {
+                self.clip_icon(Trim(n), if cut { ACCENT } else { DIM });
+            }
             self.clip_icon(ForDiscord(n), if copy { ACCENT } else { DIM });
             self.clip_icon(Delete(n), if asking || delete { ERROR } else { DIM });
         }
         match clips.len() {
             0 => {}
-            1 => self.group_title("1 clip", CLIPS_TOP - self.at.scroll),
-            n => self.group_title(&format!("{n} clips"), CLIPS_TOP - self.at.scroll),
+            1 => self.group_title(if shots { "1 screenshot" } else { "1 clip" }, CLIPS_TOP - self.at.scroll),
+            n => self.group_title(&format!("{n} {}", if shots { "screenshots" } else { "clips" }), CLIPS_TOP - self.at.scroll),
         }
         if chosen.is_none() && !clips.is_empty() {
             self.text("Select", self.at.area(Select), SMALL, if self.hover(Select) { WHITE } else { DIM }, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
@@ -1410,7 +1489,7 @@ impl Painter<'_> {
             self.round([self.at.width - 9, y, self.at.width - 5, y + length], 2, TRACK, true);
         }
         if clips.is_empty() {
-            let text = format!("No clips yet. {} saves one.", draft.label(SaveKey));
+            let text = if shots { format!("No screenshots yet. {} takes one.", draft.label(ShotKey)) } else { format!("No clips yet. {} saves one.", draft.label(SaveKey)) };
             self.text(&text, [LEFT, HEADER_HEIGHT, self.at.right(), self.at.bottom()], PLAIN, DIM, CENTER);
         }
         let rgb = if self.hover(Folder) { WHITE } else { ACCENT };
@@ -1505,6 +1584,13 @@ impl Painter<'_> {
                     GdipFillPolygon(self.graphics, brush as _, points.as_ptr(), 3, FillModeAlternate);
                     GdipDrawPolygon(self.graphics, pen, points.as_ptr(), 3);
                 }
+                SCREENSHOTS => {
+                    square(3.5, 5.5, 17.0, 13.0, 3.2);
+                    circle(8.6, 9.9, 1.3);
+                    // A mountain.
+                    line(6.2, 18.3, 13.8, 10.9);
+                    line(13.8, 10.9, 20.3, 16.4);
+                }
                 SOUND => {
                     for (x, half) in [(4.5, 1.7), (8.25, 4.5), (12.0, 7.2), (15.75, 3.7), (19.5, 1.7)] {
                         line(x, 12.0 - half, x, 12.0 + half);
@@ -1560,7 +1646,7 @@ impl Painter<'_> {
         let trimmer = self.form.trim.borrow();
         match &*trimmer {
             Some(t) => self.trimming(t),
-            None if page == CLIPS => self.clips(&draft),
+            None if self.form.gallery() => self.clips(&draft),
             None => {}
         }
         self.sidebar();
@@ -1615,7 +1701,7 @@ impl Painter<'_> {
                 if self.form.hdr.get() {
                     self.text("HDR is on, so colors may look wrong", [LEFT + 100, 212, right - 2, 232], SMALL, ERROR, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
                 }
-                self.slider(Bitrate, "Bit rate", &draft, None);
+                self.slider(Bitrate, if draft.config.quality > 0 { "Highest bit rate" } else { "Bit rate" }, &draft, None);
                 self.dropdown(Quality, "Quality", true, &draft);
                 self.dropdown(Monitor, "Monitor", true, &draft);
                 self.dropdown(Resolution, "Resolution", true, &draft);
@@ -1630,11 +1716,12 @@ impl Painter<'_> {
                 self.dropdown(PcSound, "Sound to record", true, &draft);
                 self.dropdown(PcDevice, "Output", draft.config.pc_sound, &draft);
                 self.slider(PcVolume, "Game volume", &draft, None);
+                self.slider(DiscordVolume, "Discord volume", &draft, None);
                 let muted = draft.config.mic && self.form.original.borrow().mic && MUTED.load(Ordering::Relaxed);
                 self.dropdown(MicDevice, "Input", draft.config.mic, &draft);
                 self.slider(MicVolume, "Microphone volume", &draft, None);
                 self.switch(Mic, if muted { "Record microphone (off by hotkey)" } else { "Record microphone" }, true, draft.config.mic);
-                self.switch(MicFile, "Separate file", draft.config.mic, draft.config.mic && draft.config.mic_file);
+                self.dropdown(MicFile, "Separate audio", draft.config.mic, &draft);
                 self.slider(OwnVolume, "Notification sounds", &draft, None);
             }
             HOTKEYS => {
@@ -1650,6 +1737,10 @@ impl Painter<'_> {
                 self.recorders();
                 self.link(Browse, "Save to", &draft.config.output.display().to_string());
                 self.switch(DesktopFolder, "Own folder for desktop clips", true, draft.config.desktop_folder);
+                self.dropdown(DiscordFormat, "Discord copies", true, &draft);
+                let usable = !status::APP.is_empty();
+                self.switch(Status, "Discord status", usable, usable && draft.config.discord_status);
+                self.switch(Boost, "High priority when busy", true, draft.config.boost);
                 self.switch(Startup, "Start with Windows", true, draft.config.autostart);
                 self.switch(Auto, "Turn on and off with games", true, draft.config.auto_on_off);
                 self.update();
@@ -1752,7 +1843,7 @@ impl Form {
             let v = t.view.lock().unwrap();
             if v.length == 0 { (0.0, 1.0) } else { (v.start as f32 / v.length as f32, v.stop as f32 / v.length as f32) }
         });
-        Layout { width: unscaled(width), height: unscaled(height), scroll: self.scroll.get(), footer, cut }
+        Layout { width: unscaled(width), height: unscaled(height), scroll: self.scroll.get(), footer, shots: self.page.get() == SCREENSHOTS, cut }
     }
 
     /// Whether there is something to save.
@@ -1763,7 +1854,8 @@ impl Form {
     /// The controls that can be used now.
     fn items(&self) -> Vec<(Item, [i32; 4])> {
         let (at, page) = (self.layout(), self.page.get());
-        let page = if self.trim.borrow().is_some() { ALL } else { page };
+        // Screenshots have the same controls as clips.
+        let page = if self.trim.borrow().is_some() { ALL } else if at.shots { CLIPS } else { page };
         let choosing = self.chosen.borrow().is_some();
         let fixed = ITEMS.iter().filter(|(i, p, _)| (*p == page || *p == ALL) && (self.changed() || !matches!(i, Save | Cancel)) && (*i != Games || self.can_filter() && !choosing) && !(choosing && matches!(i, Save | Cancel)));
         let mut items: Vec<_> = fixed.map(|(i, ..)| (*i, at.area(*i))).collect();
@@ -1777,7 +1869,7 @@ impl Form {
                 items.push((Select, at.area(Select)));
             }
             for n in 0..self.clips.borrow().len() {
-                items.extend([Play(n), Trim(n), ForDiscord(n), Delete(n)].map(|i| (i, at.area(i))));
+                items.extend([Play(n), Trim(n), ForDiscord(n), Delete(n)].into_iter().filter(|i| !at.shots || *i != Trim(n)).map(|i| (i, at.area(i))));
                 if self.copies.borrow().get(n) == Some(&true) {
                     items.push((DeleteCopy(n), at.area(DeleteCopy(n))));
                 }
@@ -1787,6 +1879,11 @@ impl Form {
     }
 
     /// With one game there is nothing to choose.
+    /// Whether the page shows clips or screenshots.
+    fn gallery(&self) -> bool {
+        matches!(self.page.get(), CLIPS | SCREENSHOTS)
+    }
+
     fn can_filter(&self) -> bool {
         self.games.borrow().len() > 1
     }
@@ -1848,6 +1945,10 @@ impl Form {
         }
         let (all, current) = self.draft.borrow().choices(item);
         if let Some(n) = self.pick(item, &all, &current) {
+            if item == Resolution && all[n].0 == CUSTOM {
+                self.typed.replace(Some(String::new()));
+                return self.focus.set(Some(item));
+            }
             self.draft.borrow_mut().choose(item, &all[n].0);
             if item == Monitor {
                 self.look_for_hdr();
@@ -1933,12 +2034,12 @@ impl Form {
     }
 
     fn look_for_copies(&self) {
-        self.copies.replace(self.clips.borrow().iter().map(|c| crate::small::copy_name(c).exists()).collect());
+        self.copies.replace(self.clips.borrow().iter().map(|c| !is_shot(c) && crate::small::copy_name(c).exists()).collect());
     }
 
     fn look_for_clips(&self) {
         let output = self.original.borrow().output.clone();
-        let all = crate::small::clips(&output);
+        let all = if self.page.get() == SCREENSHOTS { crate::small::screenshots(&output) } else { crate::small::clips(&output) };
         let mut games: Vec<String> = Vec::new();
         for game in all.iter().filter_map(|c| game_of(&c.0, &output)) {
             if !games.contains(&game) {
@@ -1963,7 +2064,7 @@ impl Form {
     }
 
     fn scroll_to(&self, scroll: i32) {
-        if self.page.get() != CLIPS {
+        if !self.gallery() {
             return;
         }
         let at = self.layout();
@@ -2142,7 +2243,7 @@ impl Form {
 
     /// Where pictures of clips are in pixels, with the rows that are visible. Their dark parts must not let the blur through.
     fn picture_areas(&self) -> Vec<(std::ops::Range<i32>, RECT)> {
-        if self.page.get() != CLIPS {
+        if !self.gallery() {
             return Vec::new();
         }
         let at = self.layout();
@@ -2169,7 +2270,11 @@ impl Form {
         self.keyboard.set(false);
         self.rest_on(None);
         self.listening.set(None);
+        // What is under the mouse now, because an error or Save may appear.
         let hit = self.hit((x, y));
+        if !self.finish_typing() {
+            return self.redraw();
+        }
         self.focus.set(hit.map(|h| h.0));
         self.redraw();
         if hit.is_none() {
@@ -2177,7 +2282,7 @@ impl Form {
             self.deleting.set(None);
         }
         match hit {
-            Some((item @ (Length | Bitrate | MicVolume | PcVolume | OwnVolume), _)) => {
+            Some((item @ (Length | Bitrate | MicVolume | PcVolume | DiscordVolume | OwnVolume), _)) => {
                 self.dragging.set(Some(item));
                 let track = self.layout().track(item);
                 self.draft.borrow_mut().slide(item, x, track);
@@ -2218,7 +2323,7 @@ impl Form {
         }
         let hover = self.hit((x, y)).map(|h| h.0);
         if self.hover.replace(hover) != hover {
-            if self.page.get() == CLIPS {
+            if self.gallery() {
                 // One may have been finished meanwhile.
                 self.look_for_copies();
             }
@@ -2352,7 +2457,7 @@ impl Form {
                 if n == APP {
                     self.look_for_others();
                 }
-                if n == CLIPS {
+                if self.gallery() {
                     self.scroll.set(0);
                     self.look_for_clips();
                 }
@@ -2385,7 +2490,8 @@ impl Form {
             }
             MicDevice if !self.draft.borrow().config.mic => {}
             PcDevice if !self.draft.borrow().config.pc_sound => {}
-            Quality | Resolution | Rate | Monitor | Storage | PcSound | MicDevice | PcDevice => self.choose(item),
+            MicFile if !self.draft.borrow().config.mic => {}
+            Quality | Resolution | Rate | Monitor | Storage | DiscordFormat | PcSound | MicDevice | PcDevice | MicFile => self.choose(item),
             Games => self.choose_game(),
             Recorders => self.close_others(),
             Update => self.update(),
@@ -2393,13 +2499,18 @@ impl Form {
             Log => crate::report::show_log(),
             Discord => crate::open("https://discord.gg/sveQQ4zybB".as_ref()),
             Donate => crate::open("https://ko-fi.com/kleowo".as_ref()),
+            Hevc => {
+                self.draft.borrow_mut().step(item, true);
+                let missing = self.draft.borrow().config.hevc && !crate::encoder::opens_hevc();
+                *self.error.borrow_mut() = if missing { "Windows can't open HEVC on this PC. First get HEVC Video Extensions from the Microsoft Store.".into() } else { String::new() };
+            }
             _ => self.draft.borrow_mut().step(item, true),
         }
         self.redraw();
     }
 
     fn stop_choosing(&self) {
-        if self.page.get() == CLIPS {
+        if self.gallery() {
             self.chosen.replace(None);
             self.focus.set(None);
             self.hover.set(None);
@@ -2417,7 +2528,46 @@ impl Form {
         }
     }
 
+    /// Takes over the size that is being typed. False when it can't be used.
+    fn finish_typing(&self) -> bool {
+        let Some(text) = self.typed.borrow().clone() else { return true };
+        self.error.borrow_mut().clear();
+        if !text.is_empty() {
+            let Ok(size) = config::parse_size(&text) else {
+                *self.error.borrow_mut() = "Type a width and height like 1440x1080: even numbers from 256 to 4096.".into();
+                return false;
+            };
+            self.draft.borrow_mut().config.video_size = size;
+        }
+        self.typed.replace(None);
+        true
+    }
+
+    fn type_letter(&self, letter: u32) {
+        if let Some(text) = &mut *self.typed.borrow_mut() {
+            match char::from_u32(letter) {
+                Some('\u{8}') => drop(text.pop()),
+                Some(c @ '0'..='9') if text.len() < 9 => text.push(c),
+                Some('x' | 'X' | '*' | ' ') if !text.is_empty() && !text.contains('x') => text.push('x'),
+                _ => return,
+            }
+        }
+        self.redraw();
+    }
+
     fn key(&self, vk: VIRTUAL_KEY) {
+        if self.typed.borrow().is_some() {
+            match vk {
+                VK_ESCAPE => {
+                    self.typed.replace(None);
+                    self.error.borrow_mut().clear();
+                }
+                VK_RETURN | VK_TAB => drop(self.finish_typing()),
+                // The rest arrives as letters.
+                _ => return,
+            }
+            return self.redraw();
+        }
         if let Some(item) = self.listening.get() {
             return self.new_hotkey(item, vk);
         }
@@ -2453,10 +2603,10 @@ impl Form {
                     self.scroll_to(layout.scroll + by);
                 }
             }
-            (VK_LEFT | VK_RIGHT, Some(item @ (Length | Quality | Monitor | Resolution | Rate | Bitrate | MicVolume | PcVolume | OwnVolume | MicDevice | PcDevice | Storage | PcSound))) => {
+            (VK_LEFT | VK_RIGHT, Some(item @ (Length | Quality | Monitor | Resolution | Rate | Bitrate | MicVolume | PcVolume | DiscordVolume | OwnVolume | MicDevice | PcDevice | Storage | DiscordFormat | PcSound | MicFile))) => {
                 self.draft.borrow_mut().step(item, vk == VK_RIGHT)
             }
-            (VK_SPACE | VK_RETURN, Some(item @ (Page(_) | Quality | Resolution | Storage | PcSound | Rate | Monitor | MicDevice | PcDevice | Stretch | Hevc | Mouse | Mic | MicFile | DesktopFolder | Startup | Auto | SaveKey | RecordKey | OnOffKey | DiscordKey | MicKey | ShotKey | Browse | Recorders | Update | Report | Log | Discord | Donate | Play(_) | Trim(_) | TrimSave | TrimBack | ForDiscord(_) | Delete(_) | DeleteCopy(_) | Select | SelectAll | SelectStop | DeleteSelected | Folder | Games | Cancel | Minimize | Maximize | Close | Save))) => {
+            (VK_SPACE | VK_RETURN, Some(item @ (Page(_) | Quality | Resolution | Storage | DiscordFormat | PcSound | Rate | Monitor | MicDevice | PcDevice | Stretch | Hevc | Mouse | Mic | MicFile | DesktopFolder | Startup | Auto | Status | Boost | SaveKey | RecordKey | OnOffKey | DiscordKey | MicKey | ShotKey | Browse | Recorders | Update | Report | Log | Discord | Donate | Play(_) | Trim(_) | TrimSave | TrimBack | ForDiscord(_) | Delete(_) | DeleteCopy(_) | Select | SelectAll | SelectStop | DeleteSelected | Folder | Games | Cancel | Minimize | Maximize | Close | Save))) => {
                 return self.press(item);
             }
             (VK_RETURN, _) if self.trim.borrow().is_none() => return self.save(),
@@ -2539,7 +2689,7 @@ impl Form {
                 // The button is gone now.
                 self.focus.set(None);
                 self.hover.set(None);
-                if self.page.get() == CLIPS {
+                if self.gallery() {
                     self.look_for_clips();
                 }
                 (self.on_done)(true);
@@ -2596,9 +2746,17 @@ impl Form {
 }
 
 /// A clip and what belongs to it.
-fn files_of(clip: &Path) -> [PathBuf; 4] {
+fn files_of(clip: &Path) -> Vec<PathBuf> {
+    // A clip can have the same name as a screenshot, and keeps what belongs to it.
+    if is_shot(clip) {
+        return vec![clip.into()];
+    }
     let [game, microphone] = crate::mp4::part_names(clip);
-    [clip.into(), crate::small::copy_name(clip), game, microphone]
+    vec![clip.into(), crate::small::copy_name(clip), game, microphone]
+}
+
+fn is_shot(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("png"))
 }
 
 /// Deletes the files that are there, for good. Stops at the first that can't be deleted, so a clip that is open keeps
@@ -2663,6 +2821,7 @@ extern "system" fn on_message(window: HWND, message: u32, wparam: WPARAM, lparam
             f.redraw();
         }
         WM_LBUTTONUP | WM_CAPTURECHANGED => f.mouse_up(),
+        WM_CHAR => f.type_letter(wparam.0 as u32),
         WM_KEYDOWN => {
             f.rest_on(None);
             f.key(VIRTUAL_KEY(wparam.0 as u16))
@@ -2685,8 +2844,8 @@ extern "system" fn on_message(window: HWND, message: u32, wparam: WPARAM, lparam
                 f.look_for_others();
                 f.redraw();
             }
-            // A clip may have been saved or deleted meanwhile.
-            if active && f.page.get() == CLIPS {
+            // A clip or screenshot may have been saved or deleted meanwhile.
+            if active && f.gallery() {
                 f.look_for_clips();
                 f.redraw();
             }
@@ -2773,9 +2932,16 @@ mod tests {
     }
 
     #[test]
+    fn deleting_a_screenshot_keeps_the_clip_with_its_name() {
+        let shot = Path::new(r"C:\Clips\PUBG\PUBG 2027-01-01 10-00-00.png");
+        assert_eq!(files_of(shot), [shot]);
+        assert_eq!(files_of(&shot.with_extension("mp4")).len(), 4);
+    }
+
+    #[test]
     fn every_setting_is_explained_at_its_own_name() {
         for (width, height) in [MIN, (WIDTH, HEIGHT), (1400, 900)] {
-            let at = Layout { width, height, scroll: 0, footer: false, cut: (0.0, 1.0) };
+            let at = Layout { width, height, scroll: 0, footer: false, shots: false, cut: (0.0, 1.0) };
             for page in [RECORDING, SOUND, HOTKEYS, APP, HELP] {
                 let items: Vec<_> = ITEMS.iter().filter(|(i, p, _)| *p == page && *i != Update).map(|i| i.0).collect();
                 let areas: Vec<_> = items.iter().flat_map(|i| [at.name_area(*i), at.area(*i)]).collect();
@@ -2790,7 +2956,7 @@ mod tests {
         }
     }
 
-    const NORMAL: Layout = Layout { width: WIDTH, height: HEIGHT, scroll: 0, footer: true, cut: (0.0, 1.0) };
+    const NORMAL: Layout = Layout { width: WIDTH, height: HEIGHT, scroll: 0, footer: true, shots: false, cut: (0.0, 1.0) };
 
     #[test]
     fn clip_names_split_into_game_and_time() {
@@ -2817,6 +2983,7 @@ mod tests {
             video_size: Some((1920, 1080)),
             stretch: true,
             hevc: false,
+            discord_hevc: false,
             mouse: true,
             drive: false,
             pc_sound: true,
@@ -2827,7 +2994,12 @@ mod tests {
             mic_volume: 100,
             mic_device: String::new(),
             output_device: String::new(),
-            mic_file: false,
+            apart: Apart::No,
+            discord_sound: false,
+            discord_volume: 100,
+            discord_status: false,
+            boost: true,
+            quality: 0,
             own_volume: 100,
             save_key: key(0x46),
             record_key: key(0x78),
@@ -2863,19 +3035,19 @@ mod tests {
         let mut d = draft();
         d.config.video_size = None;
         let mut names = vec![d.label(Resolution)];
-        for _ in 0..5 {
+        for _ in 0..6 {
             d.step(Resolution, true);
             names.push(d.label(Resolution));
         }
-        assert_eq!(names, ["In-game", "720p", "1080p", "1440p", "4K", "4K"]);
+        assert_eq!(names, ["In-game", "720p", "900p", "1080p", "1440p", "4K", "4K"]);
     }
 
     #[test]
     fn wide_screens_get_their_own_sizes() {
         assert_eq!(sizes((1568, 1080)), SIZES);
         let names: Vec<_> = sizes((3440, 1440)).into_iter().map(size_name).collect();
-        assert_eq!(names, ["In-game", "720p", "1080p", "1440p", "1080p wide", "1440p wide", "4K"]);
-        assert_eq!(sizes((5120, 1440)).len(), 6, "too wide for the encoder at 1440p");
+        assert_eq!(names, ["In-game", "720p", "900p", "1080p", "1440p", "1080p wide", "1440p wide", "4K"]);
+        assert_eq!(sizes((5120, 1440)).len(), 7, "too wide for the encoder at 1440p");
     }
 
     #[test]
@@ -2930,12 +3102,13 @@ mod tests {
     #[test]
     fn pc_sound_goes_from_everything_to_off() {
         let mut d = draft();
-        let seen = [true, true, true, false, false, false].map(|up| {
+        let seen = [true, true, true, true, false, false, false, false].map(|up| {
             d.step(PcSound, up);
             (d.label(PcSound), d.config.pc_sound, d.config.game_only)
         });
+        let discord = ("Game + Discord".to_string(), true, true);
         let [all, game, off] = [("Everything".into(), true, false), ("Game only".into(), true, true), ("Off".into(), false, false)];
-        assert_eq!(seen, [game.clone(), off.clone(), off, game, all.clone(), all]);
+        assert_eq!(seen, [discord.clone(), game.clone(), off.clone(), off, game, discord, all.clone(), all]);
     }
 
     #[test]
@@ -2962,14 +3135,20 @@ mod tests {
     #[test]
     fn every_choice_of_a_list_can_be_picked() {
         let mut d = draft();
-        for item in [Quality, Resolution, Storage, PcSound, Rate] {
-            for (id, name) in d.choices(item).0 {
+        for item in [Quality, Resolution, Storage, DiscordFormat, PcSound, Rate, MicFile, Monitor] {
+            for (id, name) in d.choices(item).0.into_iter().filter(|c| c.0 != CUSTOM) {
                 d.choose(item, &id);
                 assert_eq!((d.label(item), d.choices(item).1), (name, id));
             }
         }
+        d.choose(Quality, "Constant");
+        assert_eq!((d.config.quality, d.config.bitrate_mbps), (23, 50), "the bit rate stays as the limit");
+        d.choose(Quality, "High");
+        assert_eq!((d.config.quality, d.config.bitrate_mbps), (0, 28));
         d.config.bitrate_mbps = 33;
         assert_eq!(d.choices(Quality).1, "Custom", "nothing is marked");
+        d.config.video_size = Some((1440, 1080));
+        assert_eq!((d.label(Resolution).as_str(), d.choices(Resolution).1.as_str()), ("1440 x 1080", CUSTOM));
     }
 
     #[test]
@@ -2992,7 +3171,7 @@ mod tests {
         let mut d = draft();
         d.monitors = vec![("1".into(), "One".into())];
         let (all, current) = d.choices(Monitor);
-        assert_eq!(all, [("", "Main monitor"), ("1", "One")].map(|(id, name)| (id.into(), name.into())));
+        assert_eq!(all, [("", "Main monitor"), (ACTIVE, "Monitor of the game"), (GAME, "Only the game's window"), ("1", "One")].map(|(id, name)| (id.into(), name.into())));
         assert_eq!(current, "");
         d.choose(Monitor, "1");
         assert_eq!((d.label(Monitor), d.label(MicDevice)), ("One".into(), "Windows default".into()));
@@ -3050,6 +3229,9 @@ mod tests {
             let areas = [SelectAll, SelectStop, DeleteSelected].map(|i| at.area(i));
             assert!(areas[0][0] >= LEFT + 80 && areas[0][2] <= areas[1][0] && areas[1][2] <= areas[2][0] && areas[2][3] <= height && areas[0][1] >= at.bottom());
             assert!(at.area(Select)[1] >= HEADER_HEIGHT - 4 && at.area(Select)[3] <= at.card(0)[1]);
+            // On the page with screenshots the list of games starts after the longer name.
+            let (games, folder) = (Layout { shots: true, ..at }.area(Games), at.area(Folder));
+            assert!(games[0] >= LEFT + 105 && games[0] + 40 < games[2] && games[2] <= folder[0]);
             // The last clip can be scrolled into view.
             let end = Layout { scroll: at.max_scroll(50), ..at };
             assert!(end.card(49)[3] <= end.bottom());

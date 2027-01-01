@@ -371,13 +371,13 @@ impl Session {
         }
     }
 
-    fn caps(&self, which: u32) -> Result<i32> {
+    fn caps(&self, codec: GUID, which: u32) -> Result<i32> {
         unsafe {
             let mut caps: Caps = zeroed();
             (caps.version, caps.which) = (version(1), which);
             let mut value = 0;
             let get: unsafe extern "system" fn(Pointer, GUID, *mut Caps, *mut i32) -> i32 = transmute(self.functions.list[GET_CAPS]);
-            check(get(self.pointer, HEVC, &mut caps, &mut value), GET_CAPS)?;
+            check(get(self.pointer, codec, &mut caps, &mut value), GET_CAPS)?;
             Ok(value)
         }
     }
@@ -472,7 +472,7 @@ impl Colors {
 
 impl Encoder {
     /// Fails on other cards, on cards without B-frames and with old drivers.
-    pub fn new(device: &ID3D11Device, from: [u32; 2], size: [u32; 2], fps: u32, bitrate: u32) -> Result<Self> {
+    pub fn new(device: &ID3D11Device, from: [u32; 2], size: [u32; 2], fps: u32, bitrate: u32, hevc: bool) -> Result<Self> {
         let scaler = Scaler::new(device, from, size)?;
         let session = Session::open(device)?;
         let mut e = Encoder {
@@ -487,26 +487,34 @@ impl Encoder {
             count: 0,
             header: Vec::new(),
         };
-        if e.session.caps(MAX_B_FRAMES)? == 0 {
-            return Err(Error::new(E_FAIL, "This NVIDIA card has no B-frames for HEVC"));
+        let (codec, profile) = if hevc { (HEVC, HEVC_MAIN) } else { (H264, H264_HIGH) };
+        if e.session.caps(codec, MAX_B_FRAMES)? == 0 {
+            return Err(Error::new(E_FAIL, "This NVIDIA card has no B-frames for this format"));
         }
 
-        let mut preset = e.session.preset(HEVC, PRESET_P5, HIGH_QUALITY)?;
+        let mut preset = e.session.preset(codec, PRESET_P5, HIGH_QUALITY)?;
         let config = &mut preset.config;
-        config.profile = HEVC_MAIN;
+        config.profile = profile;
         config.gop = fps * 5;
-        config.hevc.keyframe_period = config.gop;
         let rate = &mut config.rate;
         (rate.mode, rate.average, rate.max, rate.buffer) = (VARIABLE_BITRATE, bitrate, bitrate * 2, bitrate * 3);
         // Looks at every frame twice, at full size. Sharper for the same number of bytes.
         rate.rest[MULTI_PASS] = 2;
         // Gives more bytes to the parts that stay the same over several frames.
         rate.switches |= TEMPORAL_AQ;
-        config.hevc.colors.set();
+        if hevc {
+            config.hevc.keyframe_period = config.gop;
+            config.hevc.colors.set();
+        } else {
+            // The same room holds the settings of H.264, in another order.
+            let h264 = unsafe { &mut *(&raw mut config.hevc).cast::<H264Config>() };
+            h264.keyframe_period = config.gop;
+            h264.colors.set();
+        }
         e.ahead = (config.interval - 1).max(0) as i64;
         let lookahead = config.rate.rest[LOOKAHEAD] >> 16;
 
-        e.session.start((HEVC, PRESET_P5, HIGH_QUALITY), e.size, fps, config, false)?;
+        e.session.start((codec, PRESET_P5, HIGH_QUALITY), e.size, fps, config, false)?;
         e.header = e.session.header()?;
 
         for _ in 0..e.ahead as u32 + lookahead + 4 {
@@ -639,7 +647,7 @@ const ROOM: usize = 8;
 
 impl Live {
     /// Fails on other cards and with old drivers.
-    pub fn new(device: &ID3D11Device, size: [u32; 2], fps: u32, bitrate: u32, hevc: bool) -> Result<Self> {
+    pub fn new(device: &ID3D11Device, size: [u32; 2], fps: u32, bitrate: u32, hevc: bool, quality: u32) -> Result<Self> {
         let session = Session::open(device)?;
         let (codec, profile) = if hevc { (HEVC, HEVC_MAIN) } else { (H264, H264_HIGH) };
         let mut preset = session.preset(codec, PRESET_P1, LOW_LATENCY)?;
@@ -648,6 +656,11 @@ impl Live {
         (config.profile, config.gop, config.interval) = (profile, fps, 1);
         // With a higher limit, a match uses it all the time after a calm menu.
         (config.rate.mode, config.rate.average, config.rate.max) = (VARIABLE_BITRATE, bitrate, bitrate);
+        if quality > 0 {
+            // Every picture gets what it needs, up to the same limit, so the replay never takes more memory.
+            config.rate.average = 0;
+            config.rate.rest[LOOKAHEAD] = config.rate.rest[LOOKAHEAD] & !0xFFFF | quality;
+        }
         // One older frame looks the same as the driver's own number, and reserves 70 MB less at 1440p.
         if hevc {
             config.hevc.refresh_to_layers[HEVC_KEPT] = 1;

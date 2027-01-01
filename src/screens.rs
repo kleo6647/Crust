@@ -6,7 +6,7 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput, IDXGIOutput6};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::HiDpi::*;
-use windows::core::Interface;
+use windows::core::{Interface, PCWSTR};
 
 pub struct Screen {
     /// The model and the port, which stay the same when the PC restarts or another monitor is plugged in.
@@ -73,6 +73,18 @@ fn name_apart(screens: &mut [Screen]) {
 
 pub fn main() -> HMONITOR {
     unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) }
+}
+
+/// The refresh rate of a monitor.
+pub fn rate(monitor: HMONITOR) -> i32 {
+    unsafe {
+        let mut about = MONITORINFOEXW::default();
+        about.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        let mut mode = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
+        let known = GetMonitorInfoW(monitor, &mut about.monitorInfo).as_bool()
+            && EnumDisplaySettingsW(PCWSTR(about.szDevice.as_ptr()), ENUM_CURRENT_SETTINGS, &mut mode).as_bool();
+        if known { mode.dmDisplayFrequency as i32 } else { 60 }
+    }
 }
 
 /// The monitor to record and its refresh rate: the wanted one, or the main one while that is not plugged in.

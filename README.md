@@ -13,7 +13,8 @@
 <br>
 <table align="center">
   <tr><th>Version</th><th>Date</th><th>Download</th></tr>
-  <tr><td>1.0.6 (newest)</td><td>Jan 1, 2027</td><td><a href="https://github.com/kleo6647/Crust/releases/download/v1.0.6/Crust.exe">Crust.exe</a></td></tr>
+  <tr><td>1.0.7 (newest)</td><td>Jan 1, 2027</td><td><a href="https://github.com/kleo6647/Crust/releases/download/v1.0.7/Crust.exe">Crust.exe</a></td></tr>
+  <tr><td>1.0.6</td><td>Jan 1, 2027</td><td><a href="https://github.com/kleo6647/Crust/releases/download/v1.0.6/Crust.exe">Crust.exe</a></td></tr>
   <tr><td>1.0.5</td><td>Jan 1, 2027</td><td><a href="https://github.com/kleo6647/Crust/releases/download/v1.0.5/Crust.exe">Crust.exe</a></td></tr>
   <tr><td>1.0.4</td><td>Jan 1, 2027</td><td><a href="https://github.com/kleo6647/Crust/releases/download/v1.0.4/Crust.exe">Crust.exe</a></td></tr>
   <tr><td>1.0.3</td><td>Dec 30, 2026</td><td><a href="https://github.com/kleo6647/Crust/releases/download/v1.0.3/Crust.exe">Crust.exe</a></td></tr>
@@ -25,7 +26,7 @@
 
 <br>
 
-One small file, no account, no ads, no watermark, and it only goes online to look for a new version.
+One small file, no account, no ads, no watermark, and it only goes online to look for a new version. If Discord is open, it also tells Discord on your PC which game you play, which you can [turn off](#good-to-know).
 
 **Lighter on RAM and CPU than NVIDIA's instant replay, Medal and Outplayed**, going by [these numbers](#compared-with-other-recorders).
 
@@ -41,14 +42,15 @@ Crust started out as **ClipRust**: *Clip* for the clips, *Rust* for the language
   </tr>
   <tr>
     <td width="50%" align="center"><b>Trim</b><br><br><img src="docs/trim.png" alt="Trimming a clip"></td>
+    <td width="50%" align="center"><b>Screenshots</b><br><br><img src="docs/settings-screenshots.png" alt="The Screenshots page"></td>
+  </tr>
+  <tr>
     <td width="50%" align="center"><b>Audio</b><br><br><img src="docs/settings-sound.png" alt="The Audio page of the settings"></td>
-  </tr>
-  <tr>
     <td width="50%" align="center"><b>Hotkeys</b><br><br><img src="docs/settings-hotkeys.png" alt="The Hotkeys page of the settings"></td>
-    <td width="50%" align="center"><b>Settings</b><br><br><img src="docs/app-page.png" alt="The Settings page"></td>
   </tr>
   <tr>
-    <td colspan="2" align="center"><b>Help</b><br><br><img src="docs/settings-help.png" width="50%" alt="The Help page of the settings"></td>
+    <td width="50%" align="center"><b>Settings</b><br><br><img src="docs/app-page.png" alt="The Settings page"></td>
+    <td width="50%" align="center"><b>Help</b><br><br><img src="docs/settings-help.png" alt="The Help page of the settings"></td>
   </tr>
 </table>
 
@@ -66,20 +68,22 @@ Prefer a zip, or an older version? They are all on the [releases page](../../rel
 
 **Updating:** Crust asks GitHub if there is a new version when it starts and once a day, never during a game. When there is one, a small window shows what is new. Click *Update now*, or open the settings, go to *Settings* and click *Check for updates* (the page is called *App* in 1.0.4 and older). Nothing is downloaded before you click *Update*. Version 1.0.0 does not have that yet, so replace its `Crust.exe` with the new one. Your settings and clips stay.
 
-To remove Crust, turn off *Start with Windows* in the settings, quit it and delete the folder.
+To remove Crust, turn off *Start with Windows* in the settings, quit it and delete the folder. Windows also remembers that folder's name for Crust, in the registry under `HKEY_CURRENT_USER\Software\Crust`.
 
 ## What it does
 
 - **Instant replay** of the last 5 seconds to 20 minutes, kept in RAM or on your drive
 - **Recording** for as long as you like
-- **Screenshots** with one key
-- **Up to 4K, and up to 240 FPS**, if your graphics card can keep up
-- **Pick the monitor** to record, if you have more than one
+- **Screenshots** with one key, and a page in the app to see, copy and delete them
+- **Up to 4K, and up to 240 FPS**, if your graphics card can keep up, or a size you type yourself
+- **Pick the monitor** to record, or let it follow your game, or record only the game's window
 - **Game sound** from the output you pick, the microphone you pick, both, or only the microphone
-- **Game only**: leaves voice chat apps and music out of the clip while a game is running
+- **Game only**: leaves voice chat apps and music out of the clip while a game is running. **Game + Discord** keeps your friends in it, with their own volume
 - **Trim** a clip on the Clips page, and play it there first. It saves a new clip in seconds and keeps the quality, because the video is not converted again
-- **Separate sound files** of the game and your microphone for editing, if you want them
+- **Separate sound** of the game and your microphone for editing, if you want it: as files, or as extra tracks in the video
+- **Constant quality** if you want it, so calm scenes take less space (NVIDIA only)
 - **Copy for Discord**: one key makes a copy of the last clip that is under 20 MB. Paste it into a chat with Ctrl+V.
+- **Discord status**: your profile shows the game you play, with its picture, and that Crust is on
 - **Sorted by game**, each in its own folder, and one for desktop clips if you want it
 - **All your clips in one place**: watch, trim, copy or delete them right in the app, also several at once. Deleted clips are gone for good, they do not go to the Recycle Bin.
 - **Optimize**: one button that quits Medal, OBS and Overwolf (Outplayed) when they run next to Crust
@@ -137,6 +141,7 @@ The CPU and FPS numbers are from an older version. Your PC and game will give di
 - It uses the video encoder of your graphics card, so NVIDIA, AMD and Intel should all work. Only NVIDIA has been tested. There Crust asks the driver directly, which takes less work, and on other cards it goes through Windows.
 - In some fullscreen games, such as older ones with OpenGL, the mouse can be missing for about 2 seconds after the game starts.
 - The sharpest Discord copy (1080p 60 FPS) needs an NVIDIA card with B-frames for HEVC. Others get 1080p 30 FPS or 720p.
+- The Discord status is on at first, so your friends see which game you play. Turn it off in *Settings*, under *Discord*. Crust only tells the Discord app on your PC, and Discord loads the picture of the game.
 - Clips longer than about 6 minutes do not fit into a Discord copy.
 - Discord copies are deleted after a day. The clips themselves stay until you delete them.
 

@@ -1,5 +1,5 @@
 use crate::buffer::{SECOND, Shared, VideoFormat};
-use crate::config::Config;
+use crate::config::{ACTIVE, Config, GAME};
 use crate::duplicate::{Duplicate, Next};
 use crate::game::Game;
 use crate::encoder::{DIRECT, Encoder, REUSE, Settings};
@@ -11,7 +11,7 @@ use std::mem::ManuallyDrop;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use windows::Foundation::TimeSpan;
+use windows::Foundation::{AsyncStatus, TimeSpan};
 use windows::Graphics::Capture::*;
 use windows::Graphics::SizeInt32;
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
@@ -25,7 +25,8 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Threading::*;
 use windows::Win32::System::WinRT::Direct3D11::*;
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
-use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CMONITORS};
+use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, IsIconic, SM_CMONITORS};
+use windows::Security::Authorization::AppCapabilityAccess::AppCapabilityAccessStatus;
 use windows::core::{Error, Interface, Result, factory};
 
 /// What to do with the next picture, when a screenshot is wanted. Runs on its own thread.
@@ -41,9 +42,10 @@ pub fn run(shared: &Shared, config: &Config, stop: &AtomicBool, report: impl Fn(
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     }
     let mut last_error = String::new();
+    let mut played = None;
     while !stop.load(Ordering::Relaxed) {
         // Ends normally when the display changes, then starts again with the new size.
-        if let Err(e) = session(shared, config, stop) {
+        if let Err(e) = session(shared, config, stop, &mut played) {
             REUSE.store(false, Ordering::Relaxed);
             DIRECT.store(false, Ordering::Relaxed);
             let text = format!("{} ({:#010x})", e.message(), e.code().0);
@@ -56,29 +58,46 @@ pub fn run(shared: &Shared, config: &Config, stop: &AtomicBool, report: impl Fn(
     }
 }
 
+/// The monitor that the game in front is on, or the last one while it runs. Otherwise the main one.
+fn monitor_of(played: &mut Option<Game>) -> HMONITOR {
+    *played = game::current().or(played.filter(Game::is_running));
+    played.map(|g| g.monitor()).filter(|m| !m.is_invalid()).unwrap_or_else(screens::main)
+}
+
 /// Changes when another monitor should be recorded. Cheap enough to ask every second.
-fn screens_now(config: &Config) -> (HMONITOR, i32) {
+fn screens_now(config: &Config, played: &mut Option<Game>) -> (HMONITOR, i32) {
+    if [ACTIVE, GAME].contains(&config.monitor.as_str()) {
+        return (monitor_of(played), 0);
+    }
     // Only a chosen monitor can come back when one is plugged in.
     let count = if config.monitor.is_empty() { 0 } else { unsafe { GetSystemMetrics(SM_CMONITORS) } };
     (screens::main(), count)
 }
 
-fn session(shared: &Shared, config: &Config, stop: &AtomicBool) -> Result<()> {
+fn session(shared: &Shared, config: &Config, stop: &AtomicBool, played: &mut Option<Game>) -> Result<()> {
     unsafe {
-        let screens_before = screens_now(config);
-        let (monitor, screen) = screens::find(&config.monitor);
+        // Only the window of the game is wanted, so nothing is recorded before there is one.
+        while config.monitor == GAME && game::current().is_none() {
+            if stop.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        let screens_before = screens_now(config, played);
+        let window = played.filter(|_| config.monitor == GAME).map(|g| g.window());
+        let (monitor, screen) = if screens_before.1 == 0 && !config.monitor.is_empty() { (screens_before.0, screens::rate(screens_before.0)) } else { screens::find(&config.monitor) };
         let fps = config.fps;
         let rates = (fps, screen);
         // On the card of the monitor, or every picture has to travel from one card to the other. The first card is the one
         // that Windows picks by itself. A card that can't encode, such as a USB screen adapter, is no help.
         let other = screens::card(monitor).filter(|c| c.0 > 0);
-        let on_other = other.and_then(|c| Parts::open(Some(&c.1), monitor, config, rates).ok()).filter(|p| p.encoder.is_chip());
+        let on_other = other.and_then(|c| Parts::open(Some(&c.1), monitor, window, config, rates).ok()).filter(|p| p.encoder.is_chip());
         if on_other.is_some() {
             log_aside("Recording on the graphics card that the monitor is connected to.".into());
         }
         let parts = match on_other {
             Some(p) => p,
-            None => Parts::open(None, monitor, config, rates)?,
+            None => Parts::open(None, monitor, window, config, rates)?,
         };
         let Parts { device, context, mut source, mut converter, mut encoder, size: (width, height) } = parts;
         let (encoder_hevc, bitrate) = (encoder.hevc, encoder.bitrate);
@@ -160,15 +179,24 @@ fn session(shared: &Shared, config: &Config, stop: &AtomicBool) -> Result<()> {
                 refused += !taken as i64;
                 help.lost += !taken as i64;
             }
-            if help.is_needed(fps) && encoder.is_chip() {
+            if help.is_needed(fps) && config.boost && encoder.is_chip() {
                 let _ = SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
                 log_aside("The PC is too busy to record every frame, so Crust now runs before other programs.".into());
             }
 
             if frame % fps as i64 == 0 {
                 device.GetDeviceRemovedReason()?;
-                if screens_now(config) != screens_before {
+                if screens_now(config, played) != screens_before {
                     return Ok(());
+                }
+                if let Some(w) = window {
+                    // Ends with the game, or goes on with another one.
+                    if played.map(|g| g.window()) != Some(w) {
+                        return Ok(());
+                    }
+                    if matches!(source, Source::Newer(Newer { window: Some(_), .. })) {
+                        continue;
+                    }
                 }
                 let still = frame - moved > 3 * fps as i64;
                 let game = game::current();
@@ -246,13 +274,13 @@ struct Parts {
 }
 
 impl Parts {
-    fn open(card: Option<&IDXGIAdapter1>, monitor: HMONITOR, config: &Config, rates: (u32, i32)) -> Result<Self> {
+    fn open(card: Option<&IDXGIAdapter1>, monitor: HMONITOR, window: Option<HWND>, config: &Config, rates: (u32, i32)) -> Result<Self> {
         let (device, context) = step("Graphics card", create_device(card))?;
-        let source = step("Screen", Source::new(&device, &context, monitor, config, rates))?;
+        let source = step("Screen", Source::new(&device, &context, monitor, window, config, rates))?;
         let (screen_width, screen_height) = source.size();
         let (width, height) = config.video_size.unwrap_or(own_size(screen_width, screen_height));
         let converter = step("Picture", Converter::new(&device, &context, screen_width, screen_height, width, height, config.stretch))?;
-        let settings = Settings { width, height, fps: rates.0, bitrate: config.bitrate_mbps * 1_000_000, hevc: config.hevc };
+        let settings = Settings { width, height, fps: rates.0, bitrate: config.bitrate_mbps * 1_000_000, hevc: config.hevc, quality: config.quality };
         let encoder = step("Video encoder", Encoder::new(&device, settings))?;
         Ok(Parts { device, context, source, converter, encoder, size: (width, height) })
     }
@@ -307,8 +335,15 @@ enum Source {
 
 impl Source {
     /// `rates` are the frame rate and the refresh rate.
-    fn new(device: &ID3D11Device, context: &ID3D11DeviceContext, monitor: HMONITOR, config: &Config, rates: (u32, i32)) -> Result<Self> {
-        let newer = Newer::new(device, context, monitor, config, rates);
+    fn new(device: &ID3D11Device, context: &ID3D11DeviceContext, monitor: HMONITOR, window: Option<HWND>, config: &Config, rates: (u32, i32)) -> Result<Self> {
+        if window.is_some() {
+            match Newer::new(device, context, monitor, window, config, rates) {
+                Ok(n) if n.no_border && n.capture.StartCapture().is_ok() => return Ok(Source::Newer(n)),
+                Err(e) => log_aside(format!("Window of the game: {} ({:#010x})", e.message(), e.code().0)),
+                _ => log_aside("The window of the game can't be captured without a border. Recording its monitor.".into()),
+            }
+        }
+        let newer = Newer::new(device, context, monitor, None, config, rates);
         // The newer way costs a little less and knows every screen, so the older one is only for a border that can't
         // be hidden, or when Windows refuses.
         let newer = match newer {
@@ -335,7 +370,17 @@ impl Source {
         if older == matches!(self, Source::Older(_)) {
             return Ok(true);
         }
-        let other = if older { Source::Older(Duplicate::new(device, context, monitor, config.mouse)?) } else { Source::new(device, context, monitor, config, rates)? };
+        let other = if older {
+            Source::Older(Duplicate::new(device, context, monitor, config.mouse)?)
+        } else {
+            let newer = Newer::new(device, context, monitor, None, config, rates)?;
+            // It would show a yellow border, so the older way goes on.
+            if !newer.no_border {
+                return Ok(true);
+            }
+            newer.capture.StartCapture()?;
+            Source::Newer(newer)
+        };
         let same = other.size() == self.size();
         if same {
             log_aside(format!("Capturing the {} way now, because of a game.", if older { "older" } else { "newer" }));
@@ -372,6 +417,8 @@ struct Newer {
     pool: Direct3D11CaptureFramePool,
     capture: GraphicsCaptureSession,
     size: SizeInt32,
+    /// Set when only this is captured.
+    window: Option<HWND>,
     no_border: bool,
     /// Kept until the next one arrives. It fills one of the buffers, so Windows copies the screen
     /// once per video frame instead of twice, which leaves more of the GPU to the game.
@@ -380,12 +427,35 @@ struct Newer {
     pointer: Option<Pointer>,
 }
 
+/// Asks Windows to leave out the yellow border. Without the permission (Screenshot borders, in the privacy settings) it
+/// takes the switch, but shows the border anyway.
+fn may_hide_border() -> bool {
+    let ask = || -> Result<AppCapabilityAccessStatus> {
+        let asked = GraphicsCaptureAccess::RequestAccessAsync(GraphicsCaptureAccessKind::Borderless)?;
+        // Windows may show a question, which must not hold up the recording.
+        for _ in 0..50 {
+            if asked.Status()? != AsyncStatus::Started {
+                return asked.GetResults();
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Ok(AppCapabilityAccessStatus::UserPromptRequired)
+    };
+    // Windows that can't be asked may still hide it.
+    ask().map_or(true, |s| s == AppCapabilityAccessStatus::Allowed)
+}
+
 impl Newer {
-    fn new(device: &ID3D11Device, context: &ID3D11DeviceContext, monitor: HMONITOR, config: &Config, (fps, hz): (u32, i32)) -> Result<Self> {
+    fn new(device: &ID3D11Device, context: &ID3D11DeviceContext, monitor: HMONITOR, window: Option<HWND>, config: &Config, (fps, hz): (u32, i32)) -> Result<Self> {
         unsafe {
-            let item: GraphicsCaptureItem =
-                factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?.CreateForMonitor(monitor)?;
+            let items = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
+            let item: GraphicsCaptureItem = window.map_or_else(|| items.CreateForMonitor(monitor), |w| items.CreateForWindow(w))?;
             let size = item.Size()?;
+            if size.Width < 64 || size.Height < 64 {
+                return Err(Error::new(E_FAIL, "It is too small"));
+            }
+            // The mouse is drawn where it is on the monitor.
+            let whole = items.CreateForMonitor::<GraphicsCaptureItem>(monitor)?.Size()? == size;
             let winrt: IDirect3DDevice =
                 CreateDirect3D11DeviceFromDXGIDevice(&device.cast::<IDXGIDevice>()?)?.cast()?;
             // One is always taken, see `picture`. When every refresh of the screen is wanted, the next can come before the
@@ -399,12 +469,16 @@ impl Newer {
             )?;
             let capture = pool.CreateCaptureSession(&item)?;
             // Hides the yellow border. Windows 10 does not have this switch.
-            let no_border = capture.SetIsBorderRequired(false).is_ok();
+            let no_border = may_hide_border() && capture.SetIsBorderRequired(false).is_ok();
             // Windows waits 16.7 ms between pictures unless asked, rounded up to a whole refresh of the screen: at
             // 144 Hz that is 48 a second. Half a frame never skips one, and costs nothing, because only one buffer
             // is free per video frame, or there is only one picture for it. Older versions can't be asked.
             let _ = capture.SetMinUpdateInterval(TimeSpan { duration: SECOND / fps as i64 / 2 });
             let pointer = match capture.SetIsCursorCaptureEnabled(false) {
+                Ok(()) if config.mouse && !whole => {
+                    capture.SetIsCursorCaptureEnabled(true)?;
+                    None
+                }
                 Ok(()) if config.mouse => match Pointer::new(device, context, monitor) {
                     Ok(p) => Some(p),
                     Err(e) => {
@@ -417,7 +491,7 @@ impl Newer {
                 Err(e) if !config.mouse => return Err(e),
                 _ => None,
             };
-            Ok(Newer { pool, capture, size, no_border, picture: None, pointer })
+            Ok(Newer { pool, capture, size, window, no_border, picture: None, pointer })
         }
     }
 
@@ -426,6 +500,11 @@ impl Newer {
         for _ in 0..3 {
             let Ok(f) = self.pool.TryGetNextFrame() else { break };
             if f.ContentSize()? != self.size {
+                // The user is in another window for a moment.
+                if self.window.is_some_and(|w| unsafe { IsIconic(w) }.as_bool()) {
+                    f.Close()?;
+                    break;
+                }
                 return Ok(Next::Changed);
             }
             let access: IDirect3DDxgiInterfaceAccess = f.Surface()?.cast()?;
@@ -713,7 +792,7 @@ mod tests {
                     let mut texture = None;
                     device.CreateTexture2D(&desc, None, Some(&mut texture)).unwrap();
                     converter.set_input(&texture.unwrap()).unwrap();
-                    let settings = Settings { width: 1920, height: 1080, fps: 60, bitrate: 20_000_000, hevc: round % 2 == 1 };
+                    let settings = Settings { width: 1920, height: 1080, fps: 60, bitrate: 20_000_000, hevc: round % 2 == 1, quality: 0 };
                     let mut encoder = Encoder::new(&device, settings).unwrap();
                     for i in 0..40 {
                         encoder.poll(|_| {}).unwrap();
@@ -735,7 +814,9 @@ mod tests {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap();
-            for hevc in [false, true] {
+            // The last ones only change a part of the picture, like a calm game.
+            let mut light = Vec::new();
+            for (hevc, quality, rows) in [(false, 0, SIZE.1), (true, 0, SIZE.1), (false, 19, SIZE.1), (false, 0, 64), (false, 28, 64), (false, 19, 64)] {
                 let (device, context) = create_device(None).unwrap();
                 let mut converter = Converter::new(&device, &context, SIZE.0, SIZE.1, SIZE.0, SIZE.1, true).unwrap();
                 let desc = D3D11_TEXTURE2D_DESC {
@@ -760,14 +841,15 @@ mod tests {
                         0xFF606060 + (seed >> 27) * 0x010101
                     })
                     .collect();
-                let mut encoder = Encoder::new(&device, Settings { width: SIZE.0, height: SIZE.1, fps: 60, bitrate: 28_000_000, hevc }).unwrap();
+                let mut encoder = Encoder::new(&device, Settings { width: SIZE.0, height: SIZE.1, fps: 60, bitrate: 28_000_000, hevc, quality }).unwrap();
                 let wanted = encoder.bitrate as f64 / 1e6;
-                let (calm, busy) = (40, 15);
+                let (calm, busy) = if quality > 0 || rows < SIZE.1 { (3, 6) } else { (40, 15) };
                 let mut seconds = vec![0; calm + busy + 1];
                 for i in 0..(calm + busy) as i64 * 60 {
                     if i >= calm as i64 * 60 {
                         let from = &noise[(i * 7919 % (SIZE.0 as i64 * 64)) as usize..];
-                        context.UpdateSubresource(&texture, 0, None, from.as_ptr() as _, SIZE.0 * 4, 0);
+                        let part = D3D11_BOX { right: SIZE.0, bottom: rows, back: 1, ..Default::default() };
+                        context.UpdateSubresource(&texture, 0, Some(&part), from.as_ptr() as _, SIZE.0 * 4, 0);
                     }
                     loop {
                         encoder.poll(|p| seconds[(p.pts / SECOND) as usize] += p.data.len() * 8).unwrap();
@@ -778,11 +860,16 @@ mod tests {
                     }
                 }
                 let rates: Vec<_> = seconds.iter().map(|b| (*b as f64 / 1e6).round()).collect();
-                println!("hevc {hevc}, wanted {wanted} Mbps, each second: {:?}", &rates[calm - 2..]);
+                println!("hevc {hevc}, quality {quality}, wanted {wanted} Mbps, each second: {:?}", &rates[calm - 2..]);
                 let average = seconds[calm..calm + busy - 1].iter().sum::<usize>() as f64 / 1e6 / (busy - 1) as f64;
                 println!("average {average:.1}");
-                assert!(average < wanted * 1.1, "{average} instead of {wanted} Mbps");
+                // The first busy second goes over it, which counts more in a short test.
+                assert!(average < wanted * if busy > 10 { 1.1 } else { 1.25 }, "{average} instead of {wanted} Mbps");
+                if rows < SIZE.1 {
+                    light.push(average);
+                }
             }
+            assert!(light[1] < light[2] && light[1] < light[0], "constant quality saves room: {light:?}");
         }
     }
 

@@ -741,7 +741,7 @@ fn cut(clip: &Path, start: i64, stop: i64) -> std::result::Result<PathBuf, Strin
 }
 
 /// Gets its real name when it is complete.
-fn cut_file(from: &Path, to: &Path, start: i64, stop: i64, zero: Option<i64>) -> std::result::Result<i64, String> {
+pub fn cut_file(from: &Path, to: &Path, start: i64, stop: i64, zero: Option<i64>) -> std::result::Result<i64, String> {
     let mut part = to.as_os_str().to_owned();
     part.push(".part");
     let part = PathBuf::from(part);
@@ -771,15 +771,16 @@ unsafe fn copy(from: &Path, to: &Path, start: i64, stop: i64, mut zero: Option<i
         let writer = MFCreateSinkWriterFromURL(&HSTRING::from(to), None, &attributes)?;
 
         // For every track of the clip: its number in the new file and whether it is video. None once it is done.
-        let mut tracks = Vec::new();
-        for stream in 0.. {
-            let Ok(kind) = reader.GetNativeMediaType(stream, 0) else { break };
+        let streams: Vec<u32> = (0..).take_while(|s| reader.GetNativeMediaType(*s, 0).is_ok()).collect();
+        let mut tracks = vec![None; streams.len()];
+        // Windows lists them the other way around. The sound with everything must come first again.
+        for stream in streams.into_iter().rev() {
+            let kind = reader.GetNativeMediaType(stream, 0)?;
             let video = match kind.GetGUID(&MF_MT_MAJOR_TYPE)? {
                 MFMediaType_Video => true,
                 MFMediaType_Audio => false,
                 _ => {
                     reader.SetStreamSelection(stream, false)?;
-                    tracks.push(None);
                     continue;
                 }
             };
@@ -787,7 +788,7 @@ unsafe fn copy(from: &Path, to: &Path, start: i64, stop: i64, mut zero: Option<i
             // Same type in and out: it is copied, not encoded again.
             let track = writer.AddStream(&kind)?;
             writer.SetInputMediaType(track, &kind, None)?;
-            tracks.push(Some((track, video)));
+            tracks[stream as usize] = Some((track, video));
         }
         // The video goes to the keyframe before the time asked for, but the sound to that time itself. So the keyframe is
         // looked up first, and then both go there. A little later, or rounding could end at the keyframe before it.

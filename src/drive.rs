@@ -136,7 +136,7 @@ mod tests {
         std::fs::write(folder.join("my clip.mp4"), "keep").unwrap();
         let files = || std::fs::read_dir(&folder).unwrap().count() - 1;
 
-        let shared: Shared = Arc::new(Mutex::new(Buffer::new(20, false)));
+        let shared: Shared = Arc::new(Mutex::new(Buffer::new(20, crate::config::Apart::No)));
         shared.lock().unwrap().set_format(VideoFormat { width: 2, height: 2, fps: 10, bitrate: 1, hevc: false, header: vec![] });
         let mut writer = Writer::new(&folder).unwrap();
         assert_eq!(files(), 0, "old file removed");
