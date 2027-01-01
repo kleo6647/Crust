@@ -112,6 +112,7 @@ fn session(shared: &Shared, config: &Config, stop: &AtomicBool, played: &mut Opt
         // The frame of the newest picture, and the newest frame in the video.
         let (mut moved, mut sent) = (0, 0);
         let (mut other_way, mut trial) = (OtherWay::default(), Trial::default());
+        let mut rescue = Rescue::default();
         let _ = SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS);
         let mut help = Help::default();
 
@@ -200,7 +201,36 @@ fn session(shared: &Shared, config: &Config, stop: &AtomicBool, played: &mut Opt
                 }
                 let still = frame - moved > 3 * fps as i64;
                 let game = game::current();
-                let stuck = still && !other_way.used && game.is_some();
+                let (is_older, border) = (matches!(source, Source::Older(_)), matches!(&source, Source::Newer(n) if !n.no_border));
+                let rescued = rescue.next(frame / fps as i64, still && is_older, border, game.is_some());
+                if let Some(how) = rescued {
+                    let trouble = if let Source::Older(o) = &source { o.trouble() } else { String::new() };
+                    log_aside(match how {
+                        Rescued::AskAgain => format!("The picture stands still in a game: {trouble}. Asking Windows for the screen again."),
+                        Rescued::Newer => format!("It still stands still: {trouble}. Capturing the newer way now, which can show a yellow border."),
+                        Rescued::Back => "Capturing the older way again, after the game.".into(),
+                    });
+                    let other = match (how, &mut source) {
+                        (Rescued::AskAgain, Source::Older(o)) => {
+                            o.renew();
+                            moved = frame;
+                            continue;
+                        }
+                        (Rescued::Newer, _) => Newer::new(&device, &context, monitor, None, config, rates).and_then(|n| n.capture.StartCapture().map(|_| Source::Newer(n))),
+                        _ => Duplicate::new(&device, &context, monitor, config.mouse).map(Source::Older),
+                    };
+                    match other {
+                        Ok(o) if o.size() == source.size() => {
+                            source = o;
+                            moved = frame;
+                        }
+                        Ok(_) => return Ok(()),
+                        Err(e) => log_aside(format!("Other screen capture: {} ({:#010x})", e.message(), e.code().0)),
+                    }
+                    continue;
+                }
+                // The older one can't look twice at the same screen.
+                let stuck = still && !is_older && !other_way.used && game.is_some();
                 let blind = stuck && trial.sees_more(|| Duplicate::new(&device, &context, monitor, false));
                 if blind || !stuck {
                     // Also because Windows allows only one at a time.
@@ -234,6 +264,45 @@ impl OtherWay {
         let change = if self.used { game.is_none() } else { game.is_some_and(|g| blind || g.may_be_opengl()) };
         self.used ^= change;
         change.then_some(self.used)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Rescued {
+    AskAgain,
+    Newer,
+    Back,
+}
+
+/// For Windows that can't hide the yellow border, where the older capture is the usual one. Some games take the screen away
+/// from it in fullscreen, and the video showed the desktop all the time. A border is better than no game.
+#[derive(Default)]
+struct Rescue {
+    /// The second in which Windows was asked for the screen again.
+    asked: Option<i64>,
+    used: bool,
+    in_game: bool,
+}
+
+impl Rescue {
+    /// Asked once a second. `border` is whether the capture of now shows one.
+    fn next(&mut self, second: i64, stuck: bool, border: bool, game: bool) -> Option<Rescued> {
+        if !game {
+            let left = self.in_game;
+            *self = Rescue::default();
+            return (left && border).then_some(Rescued::Back);
+        }
+        self.in_game = true;
+        if !stuck || self.used {
+            return None;
+        }
+        // Long ago it was another pause, which asking again ended.
+        if self.asked.is_none_or(|a| second - a > 10) {
+            self.asked = Some(second);
+            return Some(Rescued::AskAgain);
+        }
+        self.used = true;
+        Some(Rescued::Newer)
     }
 }
 
@@ -357,7 +426,10 @@ impl Source {
             log_aside(format!("Newer screen capture: {} ({:#010x})", e.message(), e.code().0));
         }
         match Duplicate::new(device, context, monitor, config.mouse) {
-            Ok(d) => return Ok(Source::Older(d)),
+            Ok(d) => {
+                log_aside("Capturing the older way, because Windows can't hide the yellow border.".into());
+                return Ok(Source::Older(d));
+            }
             Err(e) => log_aside(format!("Older screen capture: {} ({:#010x})", e.message(), e.code().0)),
         }
         let newer = newer?;
@@ -892,6 +964,19 @@ mod tests {
             help.is_needed(60);
         }
         assert!(!help.is_busy(), "after a calm minute");
+    }
+
+    #[test]
+    fn a_stuck_older_way_gets_help_only_in_a_game() {
+        let mut r = Rescue::default();
+        assert_eq!(r.next(1, true, false, false), None, "a still desktop");
+        assert_eq!(r.next(2, false, false, true), None);
+        assert_eq!(r.next(5, true, false, true), Some(Rescued::AskAgain));
+        assert_eq!(r.next(30, true, false, true), Some(Rescued::AskAgain), "another pause");
+        assert_eq!(r.next(34, true, false, true), Some(Rescued::Newer));
+        assert_eq!(r.next(40, true, true, true), None, "once in a game");
+        assert_eq!(r.next(41, false, true, false), Some(Rescued::Back));
+        assert_eq!(r.next(42, false, true, false), None);
     }
 
     #[test]
