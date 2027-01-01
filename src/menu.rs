@@ -233,7 +233,7 @@ impl Menu<'_> {
                 }
             }
             let _ = GdiFlush();
-            crate::glass::soften(std::slice::from_raw_parts_mut(pixels as *mut u32, (self.width * height) as usize), self.width as usize, |_, _| false);
+            crate::glass::soften(std::slice::from_raw_parts_mut(pixels as *mut u32, (self.width * height) as usize), self.width as usize, &RECT { right: self.width, bottom: height, ..Default::default() }, |_| |_| false);
             let screen = GetDC(Some(self.window));
             let _ = BitBlt(screen, 0, 0, self.width, height, Some(dc), 0, 0, SRCCOPY);
             ReleaseDC(Some(self.window), screen);

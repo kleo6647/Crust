@@ -291,7 +291,7 @@ unsafe fn draw(dc: HDC, dpi: i32, release: &Release, hover: Option<Button>, glas
         }
         if glass {
             let _ = GdiFlush();
-            crate::glass::soften(std::slice::from_raw_parts_mut(pixels as *mut u32, (size.cx * size.cy) as usize), size.cx as usize, |_, _| false);
+            crate::glass::soften(std::slice::from_raw_parts_mut(pixels as *mut u32, (size.cx * size.cy) as usize), size.cx as usize, &RECT { right: size.cx, bottom: size.cy, ..Default::default() }, |_| |_| false);
         }
         let place = |x: f32| RECT { left: x as i32, top: top as i32, right: (x + w) as i32, bottom: (top + h) as i32 };
         Ok((bitmap, size, areas.map(|(b, x)| (b, place(x)))))

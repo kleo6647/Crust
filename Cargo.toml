@@ -1,6 +1,6 @@
 [package]
 name = "crust"
-version = "1.0.5"
+version = "1.0.6"
 edition = "2024"
 description = "A very light instant replay and gameplay recorder for Windows"
 license = "MIT"
@@ -16,6 +16,7 @@ features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_DirectComposition",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",

@@ -120,19 +120,33 @@ fn layer(brightness: u8) -> (u32, i32, i32) {
     (((TINT * (1.0 - light) + light) * 255.0).round() as u32, fixed(add), fixed(times))
 }
 
-/// Turns a finished picture into glass, except where `opaque` says so for a column and row.
-pub fn soften(pixels: &mut [u32], width: usize, opaque: impl Fn(i32, i32) -> bool) {
+/// Turns a part of a finished picture into glass, except where it is opaque: `opaque` makes
+/// the question for the columns of a row.
+pub fn soften<Q: Fn(i32) -> bool>(pixels: &mut [u32], width: usize, area: &RECT, opaque: impl Fn(i32) -> Q) {
     let layers: [_; 256] = std::array::from_fn(|n| layer(n as u8));
-    for (n, pixel) in pixels.iter_mut().enumerate() {
-        if opaque((n % width) as i32, (n / width) as i32) {
-            *pixel |= 0xFF000000;
-            continue;
+    for (y, row) in (area.top..area.bottom).zip(pixels.chunks_mut(width).skip(area.top as usize)) {
+        let opaque = opaque(y);
+        // Most pixels are like the one before.
+        let mut last = None;
+        for (x, pixel) in (area.left..area.right).zip(&mut row[area.left as usize..]) {
+            if opaque(x) {
+                *pixel |= 0xFF000000;
+                continue;
+            }
+            let before = *pixel;
+            if let Some((same, done)) = last
+                && same == before
+            {
+                *pixel = done;
+                continue;
+            }
+            let [blue, green, red, _] = pixel.to_le_bytes();
+            let (solid, add, times) = layers[red.max(green).max(blue) as usize];
+            // No part may be more than how solid it is.
+            let part = |color: u8| ((add + color as i32 * times) >> 16).clamp(0, solid as i32) as u32;
+            *pixel = solid << 24 | part(red) << 16 | part(green) << 8 | part(blue);
+            last = Some((before, *pixel));
         }
-        let [blue, green, red, _] = pixel.to_le_bytes();
-        let (solid, add, times) = layers[red.max(green).max(blue) as usize];
-        // No part may be more than how solid it is.
-        let part = |color: u8| ((add + color as i32 * times) >> 16).clamp(0, solid as i32) as u32;
-        *pixel = solid << 24 | part(red) << 16 | part(green) << 8 | part(blue);
     }
 }
 
@@ -150,10 +164,18 @@ mod tests {
     }
 
     #[test]
+    fn equal_pixels_get_the_same_glass() {
+        let mut pixels = [0, 0, 0x18181B, 0x18181B];
+        soften(&mut pixels, 4, &RECT { right: 4, bottom: 1, ..Default::default() }, |_| |_| false);
+        assert!(pixels[0] >> 24 > 0 && pixels[0] == pixels[1] && pixels[2] == pixels[3] && pixels[1] != pixels[2]);
+    }
+
+    #[test]
     fn only_dark_parts_let_the_blur_through() {
-        let mut pixels = [0x111111, 0x18181B, 0xFFFFFF, 0x111113];
-        soften(&mut pixels, 4, |x, _| x == 3);
-        let [back, card, white, picture] = pixels;
+        let mut pixels = [0x111111, 0x18181B, 0xFFFFFF, 0x111113, 5, 6, 7, 8];
+        soften(&mut pixels, 4, &RECT { right: 4, bottom: 1, ..Default::default() }, |_| |x| x == 3);
+        let [back, card, white, picture, rest @ ..] = pixels;
+        assert_eq!(rest, [5, 6, 7, 8], "outside of the area nothing changes");
         assert_eq!(back >> 24, (255.0 * TINT) as u32);
         assert!(card >> 24 > back >> 24 && card >> 24 < 200, "a card is a bit lighter, but still glass");
         assert!(card & 0xFF > back & 0xFF);

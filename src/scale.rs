@@ -5,6 +5,7 @@ use std::mem::transmute;
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::Foundation::FreeLibrary;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
 use windows::core::{Error, HRESULT, PCSTR, Result, s, w};
 
@@ -75,7 +76,7 @@ pub fn texture(device: &ID3D11Device, [width, height]: [u32; 2], bind: D3D11_BIN
     Ok(texture.unwrap())
 }
 
-/// The compiler is part of Windows. It is loaded here so the recorder never has it in memory.
+/// The compiler is part of Windows. It only stays in memory for as long as this takes.
 pub fn compile(text: &str, entry: PCSTR, kind: PCSTR) -> Result<Vec<u8>> {
     type Compile = unsafe extern "system" fn(
         *const u8, usize, PCSTR, *const c_void, *const c_void, PCSTR, PCSTR, u32, u32, *mut Option<ID3DBlob>, *mut Option<ID3DBlob>,
@@ -85,9 +86,12 @@ pub fn compile(text: &str, entry: PCSTR, kind: PCSTR) -> Result<Vec<u8>> {
         let compile: Compile = transmute(GetProcAddress(library, s!("D3DCompile")).ok_or_else(Error::from_thread)?);
         let (mut code, mut errors) = (None, None);
         let nothing = std::ptr::null();
-        compile(text.as_ptr(), text.len(), PCSTR::null(), nothing, nothing, entry, kind, 0, 0, &mut code, &mut errors).ok()?;
-        let code = code.unwrap();
-        Ok(std::slice::from_raw_parts(code.GetBufferPointer() as *const u8, code.GetBufferSize()).to_vec())
+        let result = compile(text.as_ptr(), text.len(), PCSTR::null(), nothing, nothing, entry, kind, 0, 0, &mut code, &mut errors);
+        let done = code.as_ref().map_or(Vec::new(), |c| std::slice::from_raw_parts(c.GetBufferPointer() as *const u8, c.GetBufferSize()).to_vec());
+        // They belong to the compiler, so they go first.
+        drop((code, errors));
+        let _ = FreeLibrary(library);
+        result.ok().map(|_| done)
     }
 }
 

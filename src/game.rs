@@ -71,6 +71,9 @@ unsafe fn file_name(process: u32) -> Option<String> {
     }
 }
 
+/// Games with DirectX whose window looks like one for OpenGL.
+const DIRECTX: &[&str] = &["cs2", "dota2"];
+
 impl Game {
     #[cfg(test)]
     pub fn of(process: u32) -> Self {
@@ -80,7 +83,10 @@ impl Game {
     /// Whether it may draw with OpenGL, like Minecraft and Counter-Strike 1.6. Windows does not tell, but such a window
     /// keeps its own device context. Some games with DirectX do too, those of Unreal Engine don't.
     pub fn may_be_opengl(&self) -> bool {
-        unsafe { GetClassLongW(self.window, GCL_STYLE) & CS_OWNDC.0 != 0 }
+        unsafe {
+            GetClassLongW(self.window, GCL_STYLE) & CS_OWNDC.0 != 0
+                && !file_name(self.process).is_some_and(|n| DIRECTX.contains(&n.as_str()))
+        }
     }
 
     pub fn is_running(&self) -> bool {

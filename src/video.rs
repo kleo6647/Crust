@@ -3,6 +3,7 @@ use crate::config::Config;
 use crate::duplicate::{Duplicate, Next};
 use crate::game::Game;
 use crate::encoder::{DIRECT, Encoder, REUSE, Settings};
+use crate::pointer::Pointer;
 use crate::shot::Shot;
 use crate::{game, now, screens};
 use std::cell::RefCell;
@@ -91,7 +92,7 @@ fn session(shared: &Shared, config: &Config, stop: &AtomicBool) -> Result<()> {
         let (mut new, mut late, mut refused, mut spared) = (0, 0, 0, 0);
         // The frame of the newest picture, and the newest frame in the video.
         let (mut moved, mut sent) = (0, 0);
-        let mut other_way = OtherWay::default();
+        let (mut other_way, mut trial) = (OtherWay::default(), Trial::default());
         let _ = SetPriorityClass(GetCurrentProcess(), NORMAL_PRIORITY_CLASS);
         let mut help = Help::default();
 
@@ -120,6 +121,8 @@ fn session(shared: &Shared, config: &Config, stop: &AtomicBool) -> Result<()> {
                     is_new = true;
                     moved = frame;
                 }
+                // Doesn't count as a picture of the game, see `OtherWay`.
+                Next::Mouse => is_new = true,
                 Next::Same => {}
                 Next::Changed => return Ok(()),
             }
@@ -168,7 +171,14 @@ fn session(shared: &Shared, config: &Config, stop: &AtomicBool) -> Result<()> {
                     return Ok(());
                 }
                 let still = frame - moved > 3 * fps as i64;
-                if let Some(older) = other_way.next(still, game::current()) {
+                let game = game::current();
+                let stuck = still && !other_way.used && game.is_some();
+                let blind = stuck && trial.sees_more(|| Duplicate::new(&device, &context, monitor, false));
+                if blind || !stuck {
+                    // Also because Windows allows only one at a time.
+                    trial = Trial::default();
+                }
+                if let Some(older) = other_way.next(blind, game) {
                     match source.switch(older, &device, &context, monitor, config, rates) {
                         Ok(true) => {}
                         Ok(false) => return Ok(()),
@@ -181,7 +191,7 @@ fn session(shared: &Shared, config: &Config, stop: &AtomicBool) -> Result<()> {
     }
 }
 
-/// Some old fullscreen games are only seen by the older capture. When the picture stands still in a game that way is
+/// Some old fullscreen games are only seen by the older capture. When the newer one is blind in a game that way is
 /// used, until the user leaves the game. Also for OpenGL games: in fullscreen the newer one takes the mouse off the
 /// monitor, even when it leaves it out of the video. The older one costs the graphics card a little more. The replay goes
 /// on meanwhile.
@@ -192,10 +202,35 @@ struct OtherWay {
 
 impl OtherWay {
     /// Whether to change to the older way (true) or back (false).
-    fn next(&mut self, still: bool, game: Option<Game>) -> Option<bool> {
-        let change = if self.used { game.is_none() } else { game.is_some_and(|g| still || g.may_be_opengl()) };
+    fn next(&mut self, blind: bool, game: Option<Game>) -> Option<bool> {
+        let change = if self.used { game.is_none() } else { game.is_some_and(|g| blind || g.may_be_opengl()) };
         self.used ^= change;
         change.then_some(self.used)
+    }
+}
+
+/// Looks with the older capture while the picture stands still. A loading screen stands still too, and there the older one
+/// only costs more: on a PC with integrated graphics one frame in eight got lost.
+#[derive(Default)]
+struct Trial {
+    older: Option<Duplicate>,
+    seen: u32,
+}
+
+impl Trial {
+    /// Asked once a second. True when the older one saw something new twice in a row: once can be the moment that the
+    /// game goes on, which the newer one is about to see too.
+    fn sees_more(&mut self, open: impl FnOnce() -> Result<Duplicate>) -> bool {
+        let Some(older) = &mut self.older else {
+            self.older = open().ok();
+            // The first picture is always new.
+            if let Some(older) = &mut self.older {
+                let _ = older.next();
+            }
+            return false;
+        };
+        self.seen = if matches!(older.next(), Ok(Next::New)) { self.seen + 1 } else { 0 };
+        self.seen > 1
     }
 }
 
@@ -273,7 +308,7 @@ enum Source {
 impl Source {
     /// `rates` are the frame rate and the refresh rate.
     fn new(device: &ID3D11Device, context: &ID3D11DeviceContext, monitor: HMONITOR, config: &Config, rates: (u32, i32)) -> Result<Self> {
-        let newer = Newer::new(device, monitor, config, rates);
+        let newer = Newer::new(device, context, monitor, config, rates);
         // The newer way costs a little less and knows every screen, so the older one is only for a border that can't
         // be hidden, or when Windows refuses.
         let newer = match newer {
@@ -321,6 +356,8 @@ impl Source {
         match self {
             Source::Newer(n) => n.next(converter),
             Source::Older(o) => {
+                // It is on those pictures already.
+                converter.pointer = None;
                 let next = o.next()?;
                 if let Next::New = next {
                     converter.set_input(&o.picture)?;
@@ -338,11 +375,13 @@ struct Newer {
     no_border: bool,
     /// Kept until the next one arrives. It fills one of the buffers, so Windows copies the screen
     /// once per video frame instead of twice, which leaves more of the GPU to the game.
-    picture: Option<Direct3D11CaptureFrame>,
+    picture: Option<(Direct3D11CaptureFrame, ID3D11Texture2D)>,
+    /// Goes to the converter with the first picture. None when Windows draws the mouse, or nobody.
+    pointer: Option<Pointer>,
 }
 
 impl Newer {
-    fn new(device: &ID3D11Device, monitor: HMONITOR, config: &Config, (fps, hz): (u32, i32)) -> Result<Self> {
+    fn new(device: &ID3D11Device, context: &ID3D11DeviceContext, monitor: HMONITOR, config: &Config, (fps, hz): (u32, i32)) -> Result<Self> {
         unsafe {
             let item: GraphicsCaptureItem =
                 factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?.CreateForMonitor(monitor)?;
@@ -365,10 +404,20 @@ impl Newer {
             // 144 Hz that is 48 a second. Half a frame never skips one, and costs nothing, because only one buffer
             // is free per video frame, or there is only one picture for it. Older versions can't be asked.
             let _ = capture.SetMinUpdateInterval(TimeSpan { duration: SECOND / fps as i64 / 2 });
-            if !config.mouse {
-                capture.SetIsCursorCaptureEnabled(false)?;
-            }
-            Ok(Newer { pool, capture, size, no_border, picture: None })
+            let pointer = match capture.SetIsCursorCaptureEnabled(false) {
+                Ok(()) if config.mouse => match Pointer::new(device, context, monitor) {
+                    Ok(p) => Some(p),
+                    Err(e) => {
+                        log_aside(format!("Windows draws the mouse: {}", e.message()));
+                        capture.SetIsCursorCaptureEnabled(true)?;
+                        None
+                    }
+                },
+                // Older versions of Windows always draw it.
+                Err(e) if !config.mouse => return Err(e),
+                _ => None,
+            };
+            Ok(Newer { pool, capture, size, no_border, picture: None, pointer })
         }
     }
 
@@ -380,11 +429,28 @@ impl Newer {
                 return Ok(Next::Changed);
             }
             let access: IDirect3DDxgiInterfaceAccess = f.Surface()?.cast()?;
-            converter.set_input(&unsafe { access.GetInterface::<ID3D11Texture2D>()? })?;
-            if let Some(old) = self.picture.replace(f) {
+            let texture = unsafe { access.GetInterface::<ID3D11Texture2D>()? };
+            converter.set_input(&texture)?;
+            if let Some((old, _)) = self.picture.replace((f, texture)) {
                 old.Close()?;
             }
             next = Next::New;
+        }
+        if let Some(pointer) = self.pointer.take() {
+            converter.pointer = Some(pointer);
+        }
+        let screen = converter.screen;
+        if let (Some(pointer), true) = (&mut converter.pointer, self.picture.is_some()) {
+            match pointer.look(screen) {
+                // A new picture counts as one of the game, see `OtherWay`.
+                Ok(true) if matches!(next, Next::Same) => next = Next::Mouse,
+                Ok(_) => {}
+                Err(e) => {
+                    log_aside(format!("Windows draws the mouse now: {}", e.message()));
+                    converter.pointer = None;
+                    self.capture.SetIsCursorCaptureEnabled(true)?;
+                }
+            }
         }
         Ok(next)
     }
@@ -433,6 +499,11 @@ pub struct Converter {
     input: Option<ID3D11VideoProcessorInputView>,
     /// Windows reuses a few textures, so their views are made once and kept.
     inputs: Vec<(ID3D11Texture2D, ID3D11VideoProcessorInputView)>,
+    /// Draws the mouse when it isn't on the pictures yet.
+    pub pointer: Option<Pointer>,
+    /// Where the screen is in the video.
+    area: RECT,
+    screen: (u32, u32),
     outputs: RefCell<Vec<(ID3D11Texture2D, u32, ID3D11VideoProcessorOutputView)>>,
 }
 
@@ -440,7 +511,7 @@ pub struct Converter {
 const MAX_VIEWS: usize = 16;
 
 impl Converter {
-    fn new(
+    pub fn new(
         device: &ID3D11Device,
         context: &ID3D11DeviceContext,
         screen_width: u32,
@@ -466,8 +537,8 @@ impl Converter {
             let processor = video.CreateVideoProcessor(&list, 0)?;
             context.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
             // The whole screen is scaled to fill the whole video, unless told where to go.
+            let area = if stretch { RECT { right: width as i32, bottom: height as i32, ..Default::default() } } else { fit(screen_width, screen_height, width, height) };
             if !stretch {
-                let area = fit(screen_width, screen_height, width, height);
                 context.VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&area));
                 let black = D3D11_VIDEO_COLOR {
                     Anonymous: D3D11_VIDEO_COLOR_0 { RGBA: D3D11_VIDEO_COLOR_RGBA { R: 0.0, G: 0.0, B: 0.0, A: 1.0 } },
@@ -476,17 +547,18 @@ impl Converter {
             }
             context.VideoProcessorSetStreamColorSpace1(&processor, 0, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
             context.VideoProcessorSetOutputColorSpace1(&processor, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709);
-            Ok(Converter { context, device: video, list, processor, input: None, inputs: Vec::new(), outputs: RefCell::default() })
+            Ok(Converter { context, device: video, list, processor, input: None, inputs: Vec::new(), pointer: None, area, screen: (screen_width, screen_height), outputs: RefCell::default() })
         }
     }
 
-    /// The newest picture of the screen.
-    fn picture(&self) -> Result<ID3D11Texture2D> {
+    /// The newest picture of the screen, with the mouse.
+    pub fn picture(&self) -> Result<ID3D11Texture2D> {
         let view = self.input.as_ref().ok_or_else(|| Error::from(E_POINTER))?;
-        unsafe { view.GetResource()?.cast() }
+        let screen = unsafe { view.GetResource()?.cast()? };
+        self.pointer.as_ref().map_or(Ok(None), |p| p.copy(&screen)).map(|c| c.unwrap_or(screen))
     }
 
-    fn set_input(&mut self, texture: &ID3D11Texture2D) -> Result<()> {
+    pub fn set_input(&mut self, texture: &ID3D11Texture2D) -> Result<()> {
         if let Some((_, view)) = self.inputs.iter().find(|(t, _)| t == texture) {
             self.input = Some(view.clone());
             return Ok(());
@@ -542,8 +614,9 @@ impl Converter {
             let result =
                 self.context.VideoProcessorBlt(&self.processor, &output, 0, std::slice::from_ref(&stream));
             ManuallyDrop::drop(&mut stream.pInputSurface);
-            result
+            result?;
         }
+        self.pointer.as_ref().map_or(Ok(()), |p| p.draw(texture, slice, self.area, self.screen))
     }
 }
 

@@ -15,10 +15,10 @@ use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Graphics::GdiPlus::{
-    DashCapFlat, FillModeAlternate, GdipAddPathArc, GdipClosePathFigure, GdipCreateBitmapFromHBITMAP, GdipCreateTexture, GdipDisposeImage, GdipScaleTextureTransform, GdipTranslateTextureTransform, GpPath, MatrixOrderPrepend, WrapModeClamp, GdipCreateFromHDC, GdipCreateLineBrush, GdipCreatePath, GdipCreatePen1,
+    DashCapFlat, CombineModeReplace, FillModeAlternate, GdipSetClipRectI, GdipAddPathArc, GdipClosePathFigure, GdipCreateBitmapFromHBITMAP, GdipCreateTexture, GdipDisposeImage, GdipTranslateTextureTransform, GpPath, MatrixOrderPrepend, WrapModeClamp, GdipCreateFromHDC, GdipCreateLineBrush, GdipCreatePath, GdipCreatePen1,
     GdipCreateSolidFill, GdipDeleteBrush, GdipDeleteGraphics, GdipDeletePath, GdipDeletePen, GdipDrawBezier, GdipDrawEllipse, GdipDrawLine, GdipDrawLines, GdipDrawPolygon,
     GdipDrawPath, GdipFillEllipse, GdipFillPath, GdipFillPolygon, GdipSetInterpolationMode, GdipSetPenLineCap197819, GdipSetPenLineJoin, GdipSetSmoothingMode, GdiplusShutdown, GdiplusStartup,
-    GdiplusStartupInput, GpGraphics, InterpolationModeHighQualityBicubic, LineCapRound, LineJoinRound, PointF, SmoothingModeAntiAlias, UnitPixel,
+    GdiplusStartupInput, GpGraphics, InterpolationModeHighQualityBicubic, InterpolationModeNearestNeighbor, LineCapRound, LineJoinRound, PointF, SmoothingModeAntiAlias, UnitPixel,
     WrapModeTileFlipXY,
 };
 use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize};
@@ -35,6 +35,8 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_FETCHED: u32 = WM_APP;
 /// A trimmed clip is ready.
 pub const WM_TRIMMED: u32 = WM_APP + 1;
+/// The next picture of the clip that is played while trimming.
+pub const WM_PLAYS: u32 = WM_APP + 8;
 /// The timer that looks whether other recorders closed.
 const CLOSED: usize = 2;
 
@@ -80,7 +82,7 @@ const PAGES: [(&str, &[Group]); 6] = [
     ("Audio", &[("PC", &[84, 124, 164, 226]), ("Microphone", &[260, 300, 362, 402, 442]), ("Crust", &[476, 538])]),
     ("Hotkeys", &[("Clips", &[84, 124, 164, 204, 244]), ("On and off", &[278, 318, 358])]),
     ("Settings", &[("Start", &[84, 124, 164]), ("Files", &[198, 238, 278]), ("Performance", &[312, 352]), ("Update", &[386, 426])]),
-    ("Help", &[("Found a problem?", &[84, 124, 164]), ("Support", &[198, 238])]),
+    ("Help", &[("Found a problem?", &[84, 124, 164]), ("Support", &[198, 238, 278])]),
 ];
 const RECORDING: usize = 0;
 const CLIPS: usize = 1;
@@ -164,6 +166,7 @@ enum Item {
     /// Shows the log in its folder.
     Log,
     /// Opens the page for donations.
+    Discord,
     Donate,
     /// Plays a clip of the list.
     Play(usize),
@@ -175,11 +178,18 @@ enum Item {
     DeleteCopy(usize),
     /// Opens it to cut it shorter.
     Trim(usize),
+    /// The picture: plays what will be kept.
+    TrimPlay,
     /// Where the shorter clip starts and stops, and what to do with it.
     TrimStart,
     TrimStop,
     TrimSave,
     TrimBack,
+    /// Starts choosing several clips, and what to do with them. Clicking a clip chooses it then.
+    Select,
+    SelectAll,
+    SelectStop,
+    DeleteSelected,
     Folder,
     /// Shows only the clips of one game.
     Games,
@@ -190,7 +200,7 @@ enum Item {
 use Item::*;
 
 /// Every control, its page and its clickable area (left, top, right, bottom), in Tab order.
-const ITEMS: [(Item, usize, [i32; 4]); 46] = [
+const ITEMS: [(Item, usize, [i32; 4]); 47] = [
     (Page(RECORDING), ALL, [10, 64, 158, 100]),
     (Page(CLIPS), ALL, [10, 102, 158, 138]),
     (Page(SOUND), ALL, [10, 140, 158, 176]),
@@ -229,7 +239,8 @@ const ITEMS: [(Item, usize, [i32; 4]); 46] = [
     (Update, APP, [446, 392, 586, 420]),
     (Report, HELP, [446, 90, 586, 118]),
     (Log, HELP, [446, 130, 586, 158]),
-    (Donate, HELP, [446, 204, 586, 232]),
+    (Discord, HELP, [446, 204, 586, 232]),
+    (Donate, HELP, [446, 244, 586, 272]),
     (Games, CLIPS, [242, 14, 392, 42]),
     (Folder, CLIPS, [398, 14, 488, 42]),
     (Save, ALL, [508, 632, 600, 664]),
@@ -271,6 +282,7 @@ fn about(item: Item) -> Option<&'static str> {
         Startup => "Opens Crust with Windows and keeps a replay right away. With the switch below on, it waits for a game first.",
         Report => "Opens a page on GitHub where you can write what happened, and shows the log so you can add it. Needs a free account.",
         Log => "What Crust did and what went wrong, with the time. Good to add when you report a bug.",
+        Discord => "Opens our Discord server in your browser. Ask for help, share your clips and tell us what you want next.",
         Donate => "Opens our Ko-fi page in your browser. Crust is free and stays free, so only if you want to.",
         Recorders => "Quits Medal, OBS and Overwolf (Outplayed), because two recorders at once cost more FPS. Finish your recordings in them first.",
         Auto => "Turns Crust on when a game opens, and off when it closes.",
@@ -303,13 +315,24 @@ impl Layout {
 
     fn area(self, item: Item) -> [i32; 4] {
         let (dx, dy) = (self.width - WIDTH, self.height - HEIGHT);
-        if let TrimStart | TrimStop | TrimSave | TrimBack = item {
+        if let TrimPlay | TrimStart | TrimStop | TrimSave | TrimBack = item {
             let (r, t) = (self.right(), self.trim_box()[3]);
             return match item {
+                TrimPlay => self.trim_box(),
                 TrimStart => [self.cut_at(self.cut.0) - 14, t + 40, self.cut_at(self.cut.0), t + 68],
                 TrimStop => [self.cut_at(self.cut.1), t + 40, self.cut_at(self.cut.1) + 14, t + 68],
                 TrimSave => [r - 100, t + 82, r, t + 114],
                 _ => [r - 184, t + 82, r - 108, t + 114],
+            };
+        }
+        if let Select | SelectAll | SelectStop | DeleteSelected = item {
+            let (r, t) = (self.right(), self.height - 52);
+            return match item {
+                // Next to how many clips there are.
+                Select => [r - 46, CLIPS_TOP - 24 - self.scroll, r, CLIPS_TOP - 4 - self.scroll],
+                SelectAll => [r - 280, t, r - 200, t + 32],
+                SelectStop => [r - 196, t, r - 140, t + 32],
+                _ => [r - 132, t, r, t + 32],
             };
         }
         if let Play(n) | ForDiscord(n) | Delete(n) | DeleteCopy(n) | Trim(n) = item {
@@ -739,6 +762,10 @@ struct Form {
     grab: Cell<i32>,
     /// The clip whose delete button was clicked once.
     deleting: Cell<Option<usize>>,
+    /// The clips that are chosen, while several are.
+    chosen: RefCell<Option<Vec<PathBuf>>>,
+    /// Delete was pressed once for them.
+    sure: Cell<bool>,
     /// How big every clip is, in bytes.
     clip_sizes: RefCell<Vec<u64>>,
     /// The games that have clips, and the one whose clips are shown. Empty for all of them.
@@ -847,6 +874,8 @@ pub fn open(
             trim: RefCell::default(),
             grab: Cell::new(0),
             deleting: Cell::new(None),
+            chosen: RefCell::default(),
+            sure: Cell::new(false),
             clip_sizes: RefCell::default(),
             games: RefCell::default(),
             game: RefCell::default(),
@@ -964,7 +993,8 @@ impl Painter<'_> {
     fn text(&self, text: &str, [l, t, r, b]: [i32; 4], font: usize, rgb: u32, format: DRAW_TEXT_FORMAT) {
         let mut rect = RECT { left: self.px(l), top: self.px(t), right: self.px(r), bottom: self.px(b) };
         let mut text: Vec<u16> = text.encode_utf16().collect();
-        if text.is_empty() {
+        // Only a part of the window may be drawn again.
+        if text.is_empty() || !unsafe { RectVisible(self.dc, &rect) }.as_bool() {
             return;
         }
         unsafe {
@@ -1173,10 +1203,11 @@ impl Painter<'_> {
             let round = CreateRoundRectRgn(l, t, r + 1, b + 1, self.px(14), self.px(14));
             let from = CreateCompatibleDC(Some(self.dc));
             let old = SelectObject(from, picture.0.into());
-            SelectClipRgn(self.dc, Some(round));
+            let before = SaveDC(self.dc);
+            ExtSelectClipRgn(self.dc, Some(round), RGN_AND);
             SetStretchBltMode(self.dc, HALFTONE);
             let _ = StretchBlt(self.dc, (l + r - width) / 2, (t + b - height) / 2, width, height, Some(from), 0, 0, size.bmWidth, size.bmHeight, SRCCOPY);
-            SelectClipRgn(self.dc, None);
+            let _ = RestoreDC(self.dc, before);
             SelectObject(from, old);
             let _ = DeleteDC(from);
             let _ = DeleteObject(round.into());
@@ -1192,13 +1223,27 @@ impl Painter<'_> {
             let (width, height) = (size.bmWidth as f32, size.bmHeight as f32);
             let scale = ((r - l) / width).max((b - t) / height);
             let (x, y) = (l + (r - l - width * scale) / 2.0, t + (b - t - height * scale) / 2.0);
+            // Made smaller by GDI first, because GDI+ takes much longer for it.
+            let (x, y) = (x.floor(), y.floor());
+            let (wide, high) = ((width * scale).ceil() as i32 + 1, (height * scale).ceil() as i32 + 1);
+            let (from, to) = (CreateCompatibleDC(Some(self.dc)), CreateCompatibleDC(Some(self.dc)));
+            let small = CreateCompatibleBitmap(self.dc, wide, high);
+            let old = (SelectObject(from, picture.0.into()), SelectObject(to, small.into()));
+            SetStretchBltMode(to, HALFTONE);
+            let _ = StretchBlt(to, 0, 0, wide, high, Some(from), 0, 0, size.bmWidth, size.bmHeight, SRCCOPY);
+            SelectObject(from, old.0);
+            SelectObject(to, old.1);
+            let _ = DeleteDC(from);
+            let _ = DeleteDC(to);
             let (mut image, mut brush) = (std::ptr::null_mut(), std::ptr::null_mut());
-            GdipCreateBitmapFromHBITMAP(picture.0, HPALETTE::default(), &mut image);
+            GdipCreateBitmapFromHBITMAP(small, HPALETTE::default(), &mut image);
             GdipCreateTexture(image as _, WrapModeClamp, &mut brush);
             GdipTranslateTextureTransform(brush, x, y, MatrixOrderPrepend);
-            GdipScaleTextureTransform(brush, scale, scale, MatrixOrderPrepend);
             let path = self.round_path(area, 7);
+            GdipSetInterpolationMode(self.graphics, InterpolationModeNearestNeighbor);
             GdipFillPath(self.graphics, brush as _, path);
+            GdipSetInterpolationMode(self.graphics, InterpolationModeHighQualityBicubic);
+            let _ = DeleteObject(small.into());
             GdipDeletePath(path);
             GdipDeleteBrush(brush as _);
             GdipDisposeImage(image as _);
@@ -1212,6 +1257,9 @@ impl Painter<'_> {
         self.round(area, 7, SIDE, true);
         if let Some(picture) = &view.picture {
             self.still(picture, area);
+            if !view.playing && view.video.is_none() && !view.held && !view.unplayable {
+                self.play_sign((l + r) / 2, (t + b) / 2, self.hover(TrimPlay));
+            }
         } else {
             let text = match () {
                 _ if view.failed => "This clip can't be opened. It may still be recording.",
@@ -1238,7 +1286,12 @@ impl Painter<'_> {
                 let held = self.hover(item) || self.form.dragging.get() == Some(item);
                 self.round([x, y - 11, x + 7, y + 11], 3, if held { BRIGHT.0 } else { WHITE }, true);
             }
-            self.text("Drag the ends, or use the arrow keys.", [l, b + 82, self.at.area(TrimBack)[0] - 4, b + 114], SMALL, DIM, DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            if let Some(at) = view.at {
+                let x = self.at.cut_at(at as f32 / view.length as f32);
+                self.fill([x - 1, y - 7, x + 1, y + 8], WHITE);
+            }
+            let help = if view.unplayable { "Windows can't play this clip." } else { "Drag the ends. Space plays." };
+            self.text(help, [l, b + 82, self.at.area(TrimBack)[0] - 4, b + 114], SMALL, DIM, DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         } else if view.length > 0 {
             self.text("Too short to trim.", [l, b + 82, self.at.area(TrimBack)[0], b + 114], SMALL, DIM, DT_VCENTER | DT_SINGLELINE);
         }
@@ -1253,8 +1306,26 @@ impl Painter<'_> {
         }
     }
 
+    /// A triangle on a dark disc, over the picture.
+    fn play_sign(&self, x: i32, y: i32, hover: bool) {
+        let scale = self.form.dpi.get() as f32 / 96.0;
+        let (x, y) = (self.px(x) as f32, self.px(y) as f32);
+        unsafe {
+            let (mut disc, mut white) = (std::ptr::null_mut(), std::ptr::null_mut());
+            GdipCreateSolidFill(if hover { 0xC0000000 } else { 0x90000000 }, &mut disc);
+            GdipCreateSolidFill(0xFF000000 | WHITE, &mut white);
+            GdipFillEllipse(self.graphics, disc as _, x - 22.0 * scale, y - 22.0 * scale, 44.0 * scale, 44.0 * scale);
+            // A bit to the right, or it looks off.
+            let points = [(-6.0, -9.0), (10.0, 0.0), (-6.0, 9.0)].map(|(h, v)| PointF { X: x + h * scale, Y: y + v * scale });
+            GdipFillPolygon(self.graphics, white as _, points.as_ptr(), 3, FillModeAlternate);
+            GdipDeleteBrush(disc as _);
+            GdipDeleteBrush(white as _);
+        }
+    }
+
     fn clips(&self, draft: &Draft) {
         let clips = self.form.clips.borrow();
+        let chosen = self.form.chosen.borrow();
         let today = unsafe { GetLocalTime() };
         let today = (today.wYear as i32, today.wMonth as i32, today.wDay as i32);
         for (n, path) in clips.iter().enumerate() {
@@ -1270,7 +1341,15 @@ impl Painter<'_> {
                 self.round(area, 5, SIDE, true);
                 self.text(&text, area, SMALL, TEXT, CENTER);
             }
-            if self.hover(Play(n)) {
+            if let Some(chosen) = &*chosen {
+                let (x, y, on) = (l + 17, t + 17, chosen.contains(path));
+                self.circle(x, y, 10, if on || self.hover(Play(n)) { WHITE } else { DIM });
+                self.circle(x, y, 9, if on { ACCENT } else { SIDE });
+                if on {
+                    self.round([l, t, r, below], 7, ACCENT, false);
+                    self.lines(&[(x - 4, y), (x - 1, y + 3), (x + 4, y - 3)], WHITE);
+                }
+            } else if self.hover(Play(n)) {
                 let (x, y) = ((l + r) / 2, (t + below) / 2);
                 self.circle(x, y, 17, SIDE);
                 self.text("\u{E768}", [x - 16, y - 17, x + 18, y + 17], ICON, WHITE, CENTER);
@@ -1292,9 +1371,12 @@ impl Painter<'_> {
                 _ => (time.as_str(), DIM),
             };
             let line = DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS;
-            let end = if has_copy { r - 114 } else { r - 86 };
+            let end = if chosen.is_some() { r } else if has_copy { r - 114 } else { r - 86 };
             self.text(name, [l, below + 5, end, below + 25], PLAIN, TEXT, line);
             self.text(small, [l, below + 25, end, below + 42], SMALL, rgb, line);
+            if chosen.is_some() {
+                continue;
+            }
             if has_copy {
                 // The copy icon with a small cross on its corner.
                 let area = self.at.area(DeleteCopy(n));
@@ -1314,6 +1396,9 @@ impl Painter<'_> {
             1 => self.group_title("1 clip", CLIPS_TOP - self.at.scroll),
             n => self.group_title(&format!("{n} clips"), CLIPS_TOP - self.at.scroll),
         }
+        if chosen.is_none() && !clips.is_empty() {
+            self.text("Select", self.at.area(Select), SMALL, if self.hover(Select) { WHITE } else { DIM }, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        }
         // Clips scroll under the header and the buttons.
         self.fill([SIDE_WIDTH, 0, self.at.width + 1, HEADER_HEIGHT], BACK);
         self.fill([SIDE_WIDTH, self.at.bottom(), self.at.width + 1, self.at.height + 1], BACK);
@@ -1330,7 +1415,7 @@ impl Painter<'_> {
         }
         let rgb = if self.hover(Folder) { WHITE } else { ACCENT };
         self.text("Open folder", self.at.area(Folder), PLAIN, rgb, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-        if self.form.can_filter() {
+        if self.form.can_filter() && chosen.is_none() {
             let game = self.form.game.borrow();
             self.dropdown_value(Games, if game.is_empty() { "All games" } else { &game }, true);
         }
@@ -1572,9 +1657,10 @@ impl Painter<'_> {
             HELP => {
                 self.link(Report, "Report a bug", "Open GitHub");
                 self.link(Log, "Log file", "Show in folder");
+                self.link(Discord, "Questions or ideas?", "Join Discord");
                 self.link(Donate, "Like Crust?", "Donate");
                 let thanks = "Thank you for helping us make Crust better. We appreciate every report, even a small one.";
-                self.text(thanks, [LEFT + 2, 248, right, 284], SMALL, DIM, DT_WORDBREAK);
+                self.text(thanks, [LEFT + 2, 288, right, 324], SMALL, DIM, DT_WORDBREAK);
             }
             _ => {}
         }
@@ -1618,7 +1704,27 @@ impl Painter<'_> {
         self.text(text, [l + PAD, top + PAD - 2, l + PAD + width, top + PAD + height], SMALL, TEXT, DT_WORDBREAK);
     }
 
+    /// What can be done with the chosen clips.
+    fn choices(&self, chosen: &[PathBuf]) {
+        let line = DT_VCENTER | DT_SINGLELINE;
+        let [all, stop, delete] = [SelectAll, SelectStop, DeleteSelected].map(|i| self.at.area(i));
+        self.text(&format!("{} selected", chosen.len()), [LEFT, all[1], all[0], all[3]], PLAIN, TEXT, line);
+        let light = |item| if self.hover(item) { DIM } else { WHITE };
+        self.text(if chosen.len() < self.form.clips.borrow().len() { "Select all" } else { "Select none" }, all, PLAIN, light(SelectAll), CENTER);
+        self.text("Cancel", stop, PLAIN, light(SelectStop), CENTER);
+        let (text, rgb, back) = match () {
+            _ if chosen.is_empty() => ("Delete", DIM, SELECTED),
+            _ if self.form.sure.get() => ("Delete forever?", WHITE, 0xB8322F),
+            _ => ("Delete", ERROR, if self.hover(DeleteSelected) { TRACK } else { SELECTED }),
+        };
+        self.round(delete, 7, back, true);
+        self.text(text, delete, PLAIN, rgb, CENTER);
+    }
+
     fn footer(&self) {
+        if let Some(chosen) = &*self.form.chosen.borrow() {
+            return self.choices(chosen);
+        }
         let error = self.form.error.borrow();
         let saving = format!("Saving {CLEARS}");
         let (note, rgb, top) = if !error.is_empty() {
@@ -1641,7 +1747,7 @@ impl Form {
         // Rounded up, because sizes in pixels are rounded down.
         let unscaled = |n: i32| (n * 96 + self.dpi.get() - 1) / self.dpi.get();
         let (width, height) = self.size.get();
-        let footer = self.changed() || !self.error.borrow().is_empty();
+        let footer = self.changed() || !self.error.borrow().is_empty() || self.chosen.borrow().is_some();
         let cut = self.trim.borrow().as_ref().map_or((0.0, 1.0), |t| {
             let v = t.view.lock().unwrap();
             if v.length == 0 { (0.0, 1.0) } else { (v.start as f32 / v.length as f32, v.stop as f32 / v.length as f32) }
@@ -1658,12 +1764,18 @@ impl Form {
     fn items(&self) -> Vec<(Item, [i32; 4])> {
         let (at, page) = (self.layout(), self.page.get());
         let page = if self.trim.borrow().is_some() { ALL } else { page };
-        let fixed = ITEMS.iter().filter(|(i, p, _)| (*p == page || *p == ALL) && (self.changed() || !matches!(i, Save | Cancel)) && (*i != Games || self.can_filter()));
+        let choosing = self.chosen.borrow().is_some();
+        let fixed = ITEMS.iter().filter(|(i, p, _)| (*p == page || *p == ALL) && (self.changed() || !matches!(i, Save | Cancel)) && (*i != Games || self.can_filter() && !choosing) && !(choosing && matches!(i, Save | Cancel)));
         let mut items: Vec<_> = fixed.map(|(i, ..)| (*i, at.area(*i))).collect();
         if page == ALL {
-            items.extend([TrimStart, TrimStop, TrimBack, TrimSave].map(|i| (i, at.area(i))));
+            items.extend([TrimPlay, TrimStart, TrimStop, TrimBack, TrimSave].map(|i| (i, at.area(i))));
         }
-        if page == CLIPS {
+        if page == CLIPS && choosing {
+            items.extend((0..self.clips.borrow().len()).map(Play).chain([SelectAll, SelectStop, DeleteSelected]).map(|i| (i, at.area(i))));
+        } else if page == CLIPS {
+            if !self.clips.borrow().is_empty() {
+                items.push((Select, at.area(Select)));
+            }
             for n in 0..self.clips.borrow().len() {
                 items.extend([Play(n), Trim(n), ForDiscord(n), Delete(n)].map(|i| (i, at.area(i))));
                 if self.copies.borrow().get(n) == Some(&true) {
@@ -1683,7 +1795,7 @@ impl Form {
         let clips = HEADER_HEIGHT..self.layout().bottom();
         // The last one, because the icons are on top of their card.
         self.items().into_iter().rfind(|(i, [l, t, r, b])| {
-            (*l..*r).contains(&x) && (*t..*b).contains(&y) && (!matches!(i, Play(_) | Trim(_) | ForDiscord(_) | Delete(_) | DeleteCopy(_)) || clips.contains(&y))
+            (*l..*r).contains(&x) && (*t..*b).contains(&y) && (!matches!(i, Select | Play(_) | Trim(_) | ForDiscord(_) | Delete(_) | DeleteCopy(_)) || clips.contains(&y))
         })
     }
 
@@ -1957,10 +2069,28 @@ impl Form {
         let _ = unsafe { InvalidateRect(Some(self.window), None, false) };
     }
 
+    /// Only how far the clip was played, because the whole window takes too long to do that often.
+    fn redraw_played(&self) {
+        self.cover();
+        let [l, _, r, b] = self.layout().trim_box();
+        let [left, top, right, bottom] = [l, b + 40, r, b + 68].map(|n| n * self.dpi.get() / 96);
+        let _ = unsafe { InvalidateRect(Some(self.window), Some(&RECT { left, top, right, bottom }), false) };
+    }
+
+    /// Puts the clip that is played where its picture is.
+    fn cover(&self) {
+        let area = self.layout().trim_box().map(|n| n * self.dpi.get() / 96);
+        if let Some(t) = &mut *self.trim.borrow_mut() {
+            t.cover(self.window, area, 7 * self.dpi.get() / 96);
+        }
+    }
+
     fn paint(&self) {
         unsafe {
             let mut paint = PAINTSTRUCT::default();
             let screen = BeginPaint(self.window, &mut paint);
+            let area = paint.rcPaint;
+            let (wide, high) = (area.right - area.left, area.bottom - area.top);
             // Drawn off screen first, so it does not flicker.
             let (width, height) = self.size.get();
             let dc = CreateCompatibleDC(Some(screen));
@@ -1984,8 +2114,10 @@ impl Form {
             let old = SelectObject(dc, bitmap.into());
             SetBkMode(dc, TRANSPARENT);
             let old_font = SelectObject(dc, self.fonts.get()[0].into());
+            IntersectClipRect(dc, area.left, area.top, area.right, area.bottom);
             let mut graphics = std::ptr::null_mut();
             GdipCreateFromHDC(dc, &mut graphics);
+            GdipSetClipRectI(graphics, area.left, area.top, wide, high, CombineModeReplace);
             GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias);
             GdipSetInterpolationMode(graphics, InterpolationModeHighQualityBicubic);
             Painter { form: self, at: self.layout(), dc, graphics }.paint();
@@ -1994,9 +2126,12 @@ impl Form {
                 let _ = GdiFlush();
                 let (pictures, radius) = (self.picture_areas(), 7 * self.dpi.get() / 96);
                 let pixels = std::slice::from_raw_parts_mut(pixels as *mut u32, (width * height) as usize);
-                crate::glass::soften(pixels, width as usize, |x, y| pictures.iter().any(|(rows, p)| rows.contains(&y) && (p.left..p.right).contains(&x) && inside(p, radius, x, y)));
+                crate::glass::soften(pixels, width as usize, &area, |y| {
+                    let here: Vec<_> = pictures.iter().filter(|(rows, _)| rows.contains(&y)).map(|(_, p)| *p).collect();
+                    move |x| here.iter().any(|p| (p.left..p.right).contains(&x) && inside(p, radius, x, y))
+                });
             }
-            let _ = BitBlt(screen, 0, 0, width, height, Some(dc), 0, 0, SRCCOPY);
+            let _ = BitBlt(screen, area.left, area.top, wide, high, Some(dc), area.left, area.top, SRCCOPY);
             SelectObject(dc, old_font);
             SelectObject(dc, old);
             let _ = DeleteObject(bitmap.into());
@@ -2038,6 +2173,7 @@ impl Form {
         self.focus.set(hit.map(|h| h.0));
         self.redraw();
         if hit.is_none() {
+            self.sure.set(false);
             self.deleting.set(None);
         }
         match hit {
@@ -2110,13 +2246,44 @@ impl Form {
 
     fn press(&self, item: Item) {
         // Anything but the same clip's bin is a no.
-        let deleting = self.deleting.take();
+        let (deleting, sure) = (self.deleting.take(), self.sure.take());
         match item {
+            Select => {
+                self.error.borrow_mut().clear();
+                self.chosen.replace(Some(Vec::new()));
+                self.focus.set(None);
+                self.hover.set(None);
+            }
+            SelectAll => {
+                let clips = self.clips.borrow();
+                if let Some(chosen) = &mut *self.chosen.borrow_mut() {
+                    *chosen = if chosen.len() < clips.len() { clips.clone() } else { Vec::new() };
+                }
+            }
+            SelectStop => self.stop_choosing(),
+            DeleteSelected if sure => {
+                let chosen = self.chosen.take().unwrap_or_default();
+                // One that is open doesn't keep the others.
+                let kept = chosen.iter().filter(|c| delete(&files_of(c)).is_err()).count();
+                if kept > 0 {
+                    *self.error.borrow_mut() = format!("Could not delete {kept} of {}. Close them in other apps and try again.", chosen.len());
+                }
+                self.stop_choosing();
+                self.look_for_clips();
+            }
+            DeleteSelected => self.sure.set(self.chosen.borrow().as_ref().is_some_and(|c| !c.is_empty())),
+            Play(n) if self.chosen.borrow().is_some() => {
+                let clip = self.clips.borrow()[n].clone();
+                if let Some(chosen) = &mut *self.chosen.borrow_mut() {
+                    match chosen.iter().position(|c| *c == clip) {
+                        Some(at) => drop(chosen.remove(at)),
+                        None => chosen.push(clip),
+                    }
+                }
+            }
             Delete(n) if deleting == Some(n) => {
                 let clip = self.clips.borrow()[n].clone();
-                let [game, microphone] = crate::mp4::part_names(&clip);
-                let files = [clip.clone(), crate::small::copy_name(&clip), game, microphone];
-                *self.error.borrow_mut() = delete(&files).err().unwrap_or_default();
+                *self.error.borrow_mut() = delete(&files_of(&clip)).err().unwrap_or_default();
                 self.look_for_clips();
                 self.focus.set(None);
             }
@@ -2151,9 +2318,15 @@ impl Form {
             Save => self.save(),
             Trim(n) => {
                 let clip = self.clips.borrow()[n].clone();
-                self.trim.replace(Some(Trimmer::new(clip, self.window)));
+                let [l, t, r, b] = self.layout().trim_box().map(|n| n * self.dpi.get() / 96);
+                self.trim.replace(Some(Trimmer::new(clip, self.window, [r - l, b - t])));
                 self.focus.set(None);
                 self.hover.set(None);
+            }
+            TrimPlay => {
+                if let Some(t) = &mut *self.trim.borrow_mut() {
+                    t.play();
+                }
             }
             TrimBack => self.stop_trimming(),
             TrimSave => {
@@ -2168,6 +2341,7 @@ impl Form {
             }
             Page(n) => {
                 self.stop_trimming();
+                self.stop_choosing();
                 self.page.set(n);
                 if n == RECORDING {
                     self.look_for_monitors();
@@ -2217,10 +2391,21 @@ impl Form {
             Update => self.update(),
             Report => crate::report::open_page(),
             Log => crate::report::show_log(),
+            Discord => crate::open("https://discord.gg/sveQQ4zybB".as_ref()),
             Donate => crate::open("https://ko-fi.com/kleowo".as_ref()),
             _ => self.draft.borrow_mut().step(item, true),
         }
         self.redraw();
+    }
+
+    fn stop_choosing(&self) {
+        if self.page.get() == CLIPS {
+            self.chosen.replace(None);
+            self.focus.set(None);
+            self.hover.set(None);
+            // The bar at the bottom is gone, so the list may end earlier.
+            self.scroll_to(self.scroll.get());
+        }
     }
 
     /// Back to the list. The memory for its pictures is given back.
@@ -2239,12 +2424,15 @@ impl Form {
         let down = |k: VIRTUAL_KEY| unsafe { GetKeyState(k.0 as i32) } < 0;
         match (vk, self.focus.get()) {
             (VK_ESCAPE, _) if self.trim.borrow().is_some() => self.stop_trimming(),
+            (VK_ESCAPE, _) if self.chosen.borrow().is_some() => self.stop_choosing(),
             (VK_ESCAPE, _) => return self.close(),
             // shortcut: goes to the next keyframe only when that is within a second, like in Crust's own clips.
             (VK_LEFT, Some(TrimStart)) => self.move_end(TrimStart, |v| v.start - SECOND / 2),
             (VK_RIGHT, Some(TrimStart)) => self.move_end(TrimStart, |v| v.start + SECOND * 5 / 4),
             (VK_LEFT, Some(TrimStop)) => self.move_end(TrimStop, |v| v.stop - SECOND / 10),
             (VK_RIGHT, Some(TrimStop)) => self.move_end(TrimStop, |v| v.stop + SECOND / 10),
+            (VK_SPACE, None | Some(TrimPlay | TrimStart | TrimStop)) if self.trim.borrow().is_some() => return self.press(TrimPlay),
+            (VK_RETURN, Some(TrimPlay)) => return self.press(TrimPlay),
             (VK_TAB, focus) => {
                 let items: Vec<_> = self.items().into_iter().map(|(i, _)| i).collect();
                 let count = items.len();
@@ -2268,7 +2456,7 @@ impl Form {
             (VK_LEFT | VK_RIGHT, Some(item @ (Length | Quality | Monitor | Resolution | Rate | Bitrate | MicVolume | PcVolume | OwnVolume | MicDevice | PcDevice | Storage | PcSound))) => {
                 self.draft.borrow_mut().step(item, vk == VK_RIGHT)
             }
-            (VK_SPACE | VK_RETURN, Some(item @ (Page(_) | Quality | Resolution | Storage | PcSound | Rate | Monitor | MicDevice | PcDevice | Stretch | Hevc | Mouse | Mic | MicFile | DesktopFolder | Startup | Auto | SaveKey | RecordKey | OnOffKey | DiscordKey | MicKey | ShotKey | Browse | Recorders | Update | Report | Log | Donate | Play(_) | Trim(_) | TrimSave | TrimBack | ForDiscord(_) | Delete(_) | DeleteCopy(_) | Folder | Games | Cancel | Minimize | Maximize | Close | Save))) => {
+            (VK_SPACE | VK_RETURN, Some(item @ (Page(_) | Quality | Resolution | Storage | PcSound | Rate | Monitor | MicDevice | PcDevice | Stretch | Hevc | Mouse | Mic | MicFile | DesktopFolder | Startup | Auto | SaveKey | RecordKey | OnOffKey | DiscordKey | MicKey | ShotKey | Browse | Recorders | Update | Report | Log | Discord | Donate | Play(_) | Trim(_) | TrimSave | TrimBack | ForDiscord(_) | Delete(_) | DeleteCopy(_) | Select | SelectAll | SelectStop | DeleteSelected | Folder | Games | Cancel | Minimize | Maximize | Close | Save))) => {
                 return self.press(item);
             }
             (VK_RETURN, _) if self.trim.borrow().is_none() => return self.save(),
@@ -2407,6 +2595,12 @@ impl Form {
     }
 }
 
+/// A clip and what belongs to it.
+fn files_of(clip: &Path) -> [PathBuf; 4] {
+    let [game, microphone] = crate::mp4::part_names(clip);
+    [clip.into(), crate::small::copy_name(clip), game, microphone]
+}
+
 /// Deletes the files that are there, for good. Stops at the first that can't be deleted, so a clip that is open keeps
 /// what belongs to it.
 fn delete(files: &[PathBuf]) -> std::result::Result<(), String> {
@@ -2441,7 +2635,11 @@ extern "system" fn on_message(window: HWND, message: u32, wparam: WPARAM, lparam
     }
     let Some(f) = form() else { return default() };
     match message {
-        WM_PAINT => f.paint(),
+        WM_PAINT => {
+            f.cover();
+            f.paint();
+        }
+        WM_PLAYS => f.redraw_played(),
         WM_ERASEBKGND => return LRESULT(1),
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => f.mouse_down(f.point(lparam)),
         WM_MOUSEMOVE => f.mouse_move(f.point(lparam)),
@@ -2848,6 +3046,10 @@ mod tests {
             let areas = [TrimStart, TrimStop, TrimBack, TrimSave].map(|i| trimming.area(i));
             assert!(areas[0][2] <= areas[1][0] && areas[2][2] <= areas[3][0] && areas[1][3] <= areas[2][1]);
             assert!(trimming.trim_box()[3] > 200 && areas[3][3] <= at.bottom());
+            // What can be done with chosen clips fits under them, and Select above them.
+            let areas = [SelectAll, SelectStop, DeleteSelected].map(|i| at.area(i));
+            assert!(areas[0][0] >= LEFT + 80 && areas[0][2] <= areas[1][0] && areas[1][2] <= areas[2][0] && areas[2][3] <= height && areas[0][1] >= at.bottom());
+            assert!(at.area(Select)[1] >= HEADER_HEIGHT - 4 && at.area(Select)[3] <= at.card(0)[1]);
             // The last clip can be scrolled into view.
             let end = Layout { scroll: at.max_scroll(50), ..at };
             assert!(end.card(49)[3] <= end.bottom());

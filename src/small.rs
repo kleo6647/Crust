@@ -10,7 +10,8 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HANDLE, POINT};
-use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
+use windows::Win32::Graphics::Direct3D11::{D3D11_DECODER_PROFILE_HEVC_VLD_MAIN, ID3D11Texture2D, ID3D11VideoDevice};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12;
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
@@ -121,7 +122,9 @@ fn newest(folder: &Path) -> Option<PathBuf> {
 
 fn copy_of(clip: &Path) -> std::result::Result<PathBuf, String> {
     let size = std::fs::metadata(clip).map_err(|e| e.to_string())?.len();
-    if size <= LIMIT {
+    let plays = plays_hevc();
+    let fits = size <= LIMIT;
+    if fits && (plays || !is_hevc(clip)) {
         return Ok(clip.into());
     }
     let name = |end: &str| clip.with_file_name(format!("{}{MARK}{end}.mp4", clip.file_stem().unwrap_or_default().to_string_lossy()));
@@ -131,9 +134,13 @@ fn copy_of(clip: &Path) -> std::result::Result<PathBuf, String> {
         toast::show(text, Look::On, None);
         // Gets its real name when it is complete.
         let part = name(PART);
-        let made = make(clip, &part).and_then(|_| std::fs::rename(&part, &copy).map_err(|e| e.to_string()));
+        let made = make(clip, &part, plays).and_then(|_| std::fs::rename(&part, &copy).map_err(|e| e.to_string()));
         if made.is_err() {
             let _ = std::fs::remove_file(&part);
+            if fits {
+                // Others may still be able to play it.
+                return Ok(clip.into());
+            }
         }
         made?;
     } else if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&copy) {
@@ -181,7 +188,22 @@ fn to_clipboard(path: &Path) -> Result<()> {
     }
 }
 
-fn make(clip: &Path, copy: &Path) -> std::result::Result<(), String> {
+/// Whether the graphics card can play HEVC. Discord only plays it with such a card: on a GTX 980 Ti, which can record it
+/// but not play it, the copies had no picture.
+fn plays_hevc() -> bool {
+    let check = || -> Result<bool> {
+        let device: ID3D11VideoDevice = video::create_device(None)?.0.cast()?;
+        unsafe { Ok(device.CheckVideoDecoderFormat(&D3D11_DECODER_PROFILE_HEVC_VLD_MAIN, DXGI_FORMAT_NV12)?.as_bool()) }
+    };
+    check().unwrap_or(false)
+}
+
+/// Looks for the name of the format. Chance can put it in the picture too, then the clip only gets a copy it didn't need.
+fn is_hevc(clip: &Path) -> bool {
+    std::fs::read(clip).is_ok_and(|data| data.windows(4).any(|w| w == b"hvc1" || w == b"hev1"))
+}
+
+fn make(clip: &Path, copy: &Path, hevc: bool) -> std::result::Result<(), String> {
     unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL).map_err(|e| e.message().to_string())? };
     let work = || {
         // Encoders went up to 11% over what they were asked for, and a second try takes as long as the first.
@@ -189,9 +211,12 @@ fn make(clip: &Path, copy: &Path) -> std::result::Result<(), String> {
         // Encoders can miss the size they are asked for, so it is checked and tried again smaller.
         for _ in 0..3 {
             // From the best looking one to the one that works everywhere.
-            shrink(clip, copy, room, How::Nvidia)
-                .or_else(|_| shrink(clip, copy, room, How::Hevc))
-                .or_else(|_| shrink(clip, copy, room, How::H264))
+            let best = if hevc {
+                shrink(clip, copy, room, How::Nvidia).or_else(|_| shrink(clip, copy, room, How::Hevc))
+            } else {
+                Err(String::new())
+            };
+            best.or_else(|_| shrink(clip, copy, room, How::H264))
                 .or_else(|_| shrink(clip, copy, room, How::Cpu))?;
             let size = std::fs::metadata(copy).map_err(|e| e.to_string())?.len();
             if size <= LIMIT {

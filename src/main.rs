@@ -11,6 +11,8 @@ mod glass;
 mod menu;
 mod mp4;
 mod nvidia;
+mod pack;
+mod pointer;
 mod others;
 mod popup;
 mod report;
@@ -103,7 +105,9 @@ pub fn log(text: &str) {
     use std::io::Write;
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(report::log_file()) {
         let t = unsafe { GetLocalTime() };
-        let _ = writeln!(f, "{}-{:02}-{:02} {:02}:{:02}:{:02}  {text}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+        let line = format!("{}-{:02}-{:02} {:02}:{:02}:{:02}  {text}\n", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+        // In one go, or lines written at the same moment get mixed.
+        let _ = f.write_all(line.as_bytes());
     }
 }
 
@@ -821,10 +825,10 @@ fn start() -> std::result::Result<(), String> {
         small::run(&config.output, config.own_volume, arguments.get(1).map(Into::into));
         return Ok(());
     }
-    if let [what, clip] = &arguments[..]
+    if let [what, clip, width] = &arguments[..]
         && what == "look"
     {
-        trim::look(clip.as_ref());
+        trim::look(clip.as_ref(), width.parse().unwrap_or(0));
         return Ok(());
     }
     if arguments.first().is_some_and(|a| a == "trim") {

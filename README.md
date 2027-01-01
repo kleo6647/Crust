@@ -6,14 +6,15 @@
 
 <p align="center"><a href="https://github.com/kleo6647/Crust/releases/latest/download/Crust.exe"><img src="docs/download.svg" width="280" alt="Download Crust.exe for Windows"></a></p>
 
-<p align="center"><a href="#download">How to start</a></p>
+<p align="center"><a href="#download">How to start</a> · <a href="https://discord.gg/sveQQ4zybB">Join our Discord</a></p>
 
 <details align="center">
 <summary>Older versions</summary>
 <br>
 <table align="center">
   <tr><th>Version</th><th>Date</th><th>Download</th></tr>
-  <tr><td>1.0.5 (newest)</td><td>Jan 1, 2027</td><td><a href="https://github.com/kleo6647/Crust/releases/download/v1.0.5/Crust.exe">Crust.exe</a></td></tr>
+  <tr><td>1.0.6 (newest)</td><td>Jan 1, 2027</td><td><a href="https://github.com/kleo6647/Crust/releases/download/v1.0.6/Crust.exe">Crust.exe</a></td></tr>
+  <tr><td>1.0.5</td><td>Jan 1, 2027</td><td><a href="https://github.com/kleo6647/Crust/releases/download/v1.0.5/Crust.exe">Crust.exe</a></td></tr>
   <tr><td>1.0.4</td><td>Jan 1, 2027</td><td><a href="https://github.com/kleo6647/Crust/releases/download/v1.0.4/Crust.exe">Crust.exe</a></td></tr>
   <tr><td>1.0.3</td><td>Dec 30, 2026</td><td><a href="https://github.com/kleo6647/Crust/releases/download/v1.0.3/Crust.exe">Crust.exe</a></td></tr>
   <tr><td>1.0.2</td><td>Dec 28, 2026</td><td><a href="https://github.com/kleo6647/Crust/releases/download/v1.0.2/Crust.exe">Crust.exe</a></td></tr>
@@ -76,11 +77,11 @@ To remove Crust, turn off *Start with Windows* in the settings, quit it and dele
 - **Pick the monitor** to record, if you have more than one
 - **Game sound** from the output you pick, the microphone you pick, both, or only the microphone
 - **Game only**: leaves voice chat apps and music out of the clip while a game is running
-- **Trim** a clip on the Clips page. It saves a new clip in seconds and keeps the quality, because the video is not converted again
+- **Trim** a clip on the Clips page, and play it there first. It saves a new clip in seconds and keeps the quality, because the video is not converted again
 - **Separate sound files** of the game and your microphone for editing, if you want them
 - **Copy for Discord**: one key makes a copy of the last clip that is under 20 MB. Paste it into a chat with Ctrl+V.
 - **Sorted by game**, each in its own folder, and one for desktop clips if you want it
-- **All your clips in one place**: watch, trim, copy or delete them right in the app. Deleted clips are gone for good, they do not go to the Recycle Bin.
+- **All your clips in one place**: watch, trim, copy or delete them right in the app, also several at once. Deleted clips are gone for good, they do not go to the Recycle Bin.
 - **Optimize**: one button that quits Medal, OBS and Overwolf (Outplayed) when they run next to Crust
 - **On and off with one key**, or by itself when a game opens and closes
 - **Starts with Windows** if you want it, already turned on or waiting

@@ -1,4 +1,5 @@
 use crate::drive::Place;
+use crate::pack::Packed;
 use std::collections::VecDeque;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
@@ -15,6 +16,8 @@ pub struct Packet {
 
 /// What the PC plays, and the microphone if it is kept apart. Both cover the same time.
 pub type Sound = (Packet, Option<Packet>);
+/// The same, the way the replay keeps it.
+pub type PackedSound = (Packed, Option<Packed>);
 
 /// A frame of the replay.
 #[derive(Clone)]
@@ -63,7 +66,7 @@ pub struct Buffer {
     keep: i64,
     format: Option<Arc<VideoFormat>>,
     video: VecDeque<Frame>,
-    audio: VecDeque<Sound>,
+    audio: VecDeque<PackedSound>,
     /// Whether the microphone is kept apart.
     apart: bool,
     recorder: Option<Sender<Event>>,
@@ -74,7 +77,7 @@ pub type Shared = Arc<Mutex<Buffer>>;
 pub struct Snapshot {
     pub format: Arc<VideoFormat>,
     pub video: Vec<Frame>,
-    pub audio: Vec<Sound>,
+    pub audio: Vec<PackedSound>,
     pub apart: bool,
 }
 
@@ -135,7 +138,7 @@ impl Buffer {
     pub fn push_audio(&mut self, s: Sound) {
         self.send(|| Event::Audio(s.clone()));
         let oldest_wanted = self.video.front().map_or(s.0.pts - self.keep, |v| v.pts) - SECOND;
-        self.audio.push_back(s);
+        self.audio.push_back((Packed::new(&s.0), s.1.as_ref().map(Packed::new)));
         while self.audio.front().is_some_and(|a| a.0.pts < oldest_wanted) {
             self.audio.pop_front();
         }

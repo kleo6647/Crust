@@ -5,35 +5,68 @@
 use crate::buffer::SECOND;
 use crate::toast::Look;
 use crate::{game, mp4, sound, toast, video};
+use std::ffi::c_void;
+use std::os::windows::io::{AsHandle, AsRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::io::{BufRead, Read, Write};
 use std::process::{ChildStdin, Command, Stdio};
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::sync::{Arc, Mutex};
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use std::time::Duration;
+use windows::Win32::Foundation::{CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Graphics::DirectComposition::{IDCompositionDesktopDevice, IDCompositionRectangleClip, IDCompositionTarget, IDCompositionVisual2};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Graphics::Gdi::{CreateBitmap, InvalidateRect};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
-use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoInitializeEx};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
 use windows::Win32::System::Threading::{
     BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, PROCESS_MODE_BACKGROUND_BEGIN, PROCESS_MODE_BACKGROUND_END, SetPriorityClass,
 };
 use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW};
-use windows::core::{GUID, HSTRING, Interface, Result, w};
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+use windows::core::{BSTR, Error, GUID, HRESULT, HSTRING, Interface, Result, implement_decl, s, w};
 
 /// Added to the name of the clip.
 pub const MARK: &str = " trimmed";
 /// The shortest clip that can be made.
 pub const SHORTEST: i64 = SECOND;
-/// The widest picture shown while trimming.
-const WIDEST: u32 = 960;
+/// Pictures are at least this wide, or as wide as they are shown in a bigger window.
+const WIDE: u32 = 960;
 
 /// A clip can only start at a keyframe, so that is where the start goes. The end can be anywhere.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum End {
     Start,
     Stop,
+}
+
+/// What the other process is asked for.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Ask {
+    Look(End, i64),
+    /// From one time to another, with sound.
+    Play(i64, i64),
+    /// How big the box for the playing video is, in pixels.
+    Size(i32, i32),
+    Pause,
+}
+
+impl Ask {
+    fn read(line: &str) -> Option<Self> {
+        let mut words = line.split(' ');
+        let what = words.next()?;
+        let mut time = || words.next()?.parse::<i64>().ok();
+        Some(match what {
+            "start" => Ask::Look(End::Start, time()?),
+            "stop" => Ask::Look(End::Stop, time()?),
+            "play" => Ask::Play(time()?, time()?),
+            "size" => Ask::Size(time()? as i32, time()? as i32),
+            "pause" => Ask::Pause,
+            _ => return None,
+        })
+    }
 }
 
 /// What the settings show of the clip that is being trimmed. Times are in units of 100 ns.
@@ -46,6 +79,13 @@ pub struct View {
     pub picture: Option<crate::settings::Picture>,
     /// The user is dragging an end. The start goes to its keyframe after that, or it would jump under the mouse.
     pub held: bool,
+    pub playing: bool,
+    /// How far it was played, until an end is moved.
+    pub at: Option<i64>,
+    /// The video that plays covers the picture: its handle in the other process, and its size.
+    pub video: Option<(i64, [i32; 2])>,
+    /// Windows can show it, but not play it.
+    pub unplayable: bool,
     /// It can't be opened.
     pub failed: bool,
     /// Windows has nothing to show its picture with, but it can be cut.
@@ -59,6 +99,68 @@ pub struct Trimmer {
     pub bytes: u64,
     /// The other process ends when this is gone.
     ask: Option<ChildStdin>,
+    process: Option<OwnedHandle>,
+    /// The size that the other process was told last.
+    size: [i32; 2],
+    screen: Option<Screen>,
+}
+
+/// Shows the video of the other process over the window. The graphics card draws it, without a detour through memory.
+struct Screen {
+    /// What it was made for.
+    video: i64,
+    device: IDCompositionDesktopDevice,
+    visual: IDCompositionVisual2,
+    clip: IDCompositionRectangleClip,
+    target: IDCompositionTarget,
+}
+
+impl Screen {
+    unsafe fn new(window: HWND, process: &OwnedHandle, video: i64) -> Result<Self> {
+        unsafe {
+            let (mut own, me) = (HANDLE::default(), GetCurrentProcess());
+            DuplicateHandle(HANDLE(process.as_raw_handle()), HANDLE(video as _), me, &mut own, 0, false, DUPLICATE_SAME_ACCESS)?;
+            let make = || {
+                // Loaded only now, or it would be in the memory of the recorder all the time.
+                let library = LoadLibraryExW(w!("dcomp.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)?;
+                let create = GetProcAddress(library, s!("DCompositionCreateDevice2")).ok_or_else(Error::from_thread)?;
+                let create: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT = std::mem::transmute(create);
+                let mut device = std::ptr::null_mut();
+                create(std::ptr::null_mut(), &IDCompositionDesktopDevice::IID, &mut device).ok()?;
+                let device = IDCompositionDesktopDevice::from_raw(device);
+                let target = device.CreateTargetForHwnd(window, true)?;
+                let (visual, clip) = (device.CreateVisual()?, device.CreateRectangleClip()?);
+                visual.SetContent(&device.CreateSurfaceFromHandle(own)?)?;
+                visual.SetClip(&clip)?;
+                target.SetRoot(&visual)?;
+                Ok(Screen { video, device, visual, clip, target })
+            };
+            let made = make();
+            let _ = CloseHandle(own);
+            made
+        }
+    }
+
+    unsafe fn place(&self, [l, t, r, b]: [i32; 4], [width, height]: [i32; 2], radius: i32) -> Result<()> {
+        unsafe {
+            self.visual.SetOffsetX2(((l + r - width) / 2) as f32)?;
+            self.visual.SetOffsetY2(((t + b - height) / 2) as f32)?;
+            self.clip.SetLeft2(0.0)?;
+            self.clip.SetTop2(0.0)?;
+            self.clip.SetRight2(width as f32)?;
+            self.clip.SetBottom2(height as f32)?;
+            let radius = radius as f32;
+            self.clip.SetTopLeftRadiusX2(radius)?;
+            self.clip.SetTopLeftRadiusY2(radius)?;
+            self.clip.SetTopRightRadiusX2(radius)?;
+            self.clip.SetTopRightRadiusY2(radius)?;
+            self.clip.SetBottomLeftRadiusX2(radius)?;
+            self.clip.SetBottomLeftRadiusY2(radius)?;
+            self.clip.SetBottomRightRadiusX2(radius)?;
+            self.clip.SetBottomRightRadiusY2(radius)?;
+            self.device.Commit()
+        }
+    }
 }
 
 /// What the other process sends, before the pixels of a picture: what it is, two values, and the size of the picture.
@@ -69,18 +171,39 @@ const OPENED: i64 = 0;
 const STARTS: i64 = 1;
 /// Another picture.
 const SHOWS: i64 = 2;
+/// It plays: the time, the size of the video (the width in the upper half), and its handle where the width of a picture
+/// would be. Without a height there are no pixels.
+const PLAYS: i64 = 3;
+/// It played to the end, or it can't be played.
+const PLAYED: i64 = 4;
+
+impl Drop for Screen {
+    fn drop(&mut self) {
+        // Or the last picture stays on the window.
+        unsafe {
+            let _ = self.target.SetRoot(None);
+            let _ = self.device.Commit();
+        }
+    }
+}
 
 impl Trimmer {
-    pub fn new(clip: PathBuf, window: HWND) -> Self {
+    /// `size` is that of the box for the picture, in pixels.
+    pub fn new(clip: PathBuf, window: HWND, size: [i32; 2]) -> Self {
         let view = Arc::new(Mutex::new(View::default()));
-        let start = || Command::new(std::env::current_exe()?).arg("look").arg(&clip).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn();
+        let start = || Command::new(std::env::current_exe()?).arg("look").arg(&clip).arg(size[0].to_string()).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn();
+        let mut process = None;
         let ask = match start() {
             Ok(mut looker) => {
+                process = looker.as_handle().try_clone_to_owned().ok();
                 let ask = looker.stdin.take();
                 let (shown, window, from) = (view.clone(), window.0 as usize, looker.stdout.take().unwrap());
                 std::thread::spawn(move || {
-                    receive(from, &shown, || {
-                        let _ = unsafe { InvalidateRect(Some(HWND(window as _)), None, false) };
+                    let window = || Some(HWND(window as _));
+                    receive(from, &shown, |plays| {
+                        let _ = unsafe {
+                            if plays { PostMessageW(window(), crate::settings::WM_PLAYS, WPARAM(0), LPARAM(0)) } else { InvalidateRect(window(), None, false).ok() }
+                        };
                     });
                     // Lets Windows forget it.
                     let _ = looker.wait();
@@ -94,7 +217,7 @@ impl Trimmer {
             }
         };
         let bytes = std::fs::metadata(&clip).map_or(0, |m| m.len());
-        Trimmer { clip, view, bytes, ask }
+        Trimmer { clip, view, bytes, ask, process, size: [0; 2], screen: None }
     }
 
     /// The mouse let go of an end.
@@ -123,15 +246,67 @@ impl Trimmer {
             End::Start => &mut view.start,
             End::Stop => &mut view.stop,
         } = time;
+        (view.playing, view.at) = (false, None);
         drop(view);
+        self.ask(&format!("{} {time}", if end == End::Start { "start" } else { "stop" }));
+    }
+
+    /// Puts the video over `area` of the window while it plays, and takes it away after that.
+    pub fn cover(&mut self, window: HWND, area @ [l, t, r, b]: [i32; 4], radius: i32) {
+        let (video, playing) = {
+            let view = self.view.lock().unwrap();
+            (view.video, view.playing)
+        };
+        if playing && self.size != [r - l, b - t] {
+            self.size = [r - l, b - t];
+            self.ask(&format!("size {} {}", r - l, b - t));
+        }
+        let Some((handle, size)) = video else {
+            self.screen = None;
+            return;
+        };
+        let shown = || unsafe {
+            if self.screen.as_ref().is_none_or(|s| s.video != handle) {
+                // A window can have only one.
+                self.screen = None;
+                let process = self.process.as_ref().ok_or(MF_E_INVALIDMEDIATYPE)?;
+                self.screen = Some(Screen::new(window, process, handle)?);
+            }
+            self.screen.as_ref().unwrap().place(area, size, radius)
+        };
+        if let Err(e) = { shown }() {
+            crate::log(&format!("Trim: can't show the video: {} ({:#010x})", e.message(), e.code().0));
+            let mut view = self.view.lock().unwrap();
+            (view.playing, view.at, view.video, view.unplayable) = (false, None, None, true);
+            drop(view);
+            self.ask("pause");
+        }
+    }
+
+    /// Plays what will be kept, or pauses it.
+    pub fn play(&mut self) {
+        let mut view = self.view.lock().unwrap();
+        if view.length == 0 || view.blind || view.unplayable {
+            return;
+        }
+        view.playing = !view.playing;
+        let from = view.at.filter(|at| (view.start..view.stop).contains(at)).unwrap_or(view.start);
+        let wanted = if view.playing { format!("play {from} {}", view.stop) } else { "pause".into() };
+        drop(view);
+        // The size goes along with the next drawing.
+        self.size = [0; 2];
+        self.ask(&wanted);
+    }
+
+    fn ask(&mut self, what: &str) {
         if let Some(ask) = &mut self.ask {
-            let _ = writeln!(ask, "{} {time}", if end == End::Start { "start" } else { "stop" });
+            let _ = writeln!(ask, "{what}");
         }
     }
 }
 
-/// Takes what the other process sends until it ends.
-fn receive(mut from: impl Read, view: &Mutex<View>, redraw: impl Fn()) {
+/// Takes what the other process sends until it ends. `redraw` gets whether only the next picture of playing is new.
+fn receive(mut from: impl Read, view: &Mutex<View>, redraw: impl Fn(bool)) {
     let mut next = || -> std::io::Result<(Message, Vec<u8>)> {
         let mut message = [0; 5];
         for value in &mut message {
@@ -150,29 +325,35 @@ fn receive(mut from: impl Read, view: &Mutex<View>, redraw: impl Fn()) {
             OPENED => (view.length, view.stop, view.blind) = (a, a, b != 0),
             // Unless it was moved again meanwhile.
             STARTS if view.start == a && !view.held => view.start = b,
+            PLAYS if view.playing => (view.at, view.video) = (Some(a), Some((width, [(b >> 32) as i32, b as i32]))),
+            PLAYED => (view.playing, view.at, view.unplayable) = (false, None, b != 0),
             _ => {}
         }
         if let Some(made) = made.filter(|m| !m.is_invalid()) {
             view.picture = Some(crate::settings::Picture(made));
+            if !view.playing {
+                // The video stays until there is a picture of where it stopped.
+                view.video = None;
+            }
         }
         drop(view);
-        redraw();
+        redraw(what == PLAYS);
     }
     let mut view = view.lock().unwrap();
     if view.length == 0 {
         view.failed = true;
         drop(view);
-        redraw();
+        redraw(false);
     }
 }
 
 /// The other process: sends the pictures that are asked for.
-pub fn look(clip: &Path) {
+pub fn look(clip: &Path, width: u32) {
     let (ask, asked) = channel();
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines().map_while(std::result::Result::ok) {
-            if let Some((end, Ok(time))) = line.split_once(' ').map(|(end, time)| (end, time.parse())) {
-                let _ = ask.send((if end == "start" { End::Start } else { End::Stop }, time));
+            if let Some(wanted) = Ask::read(&line) {
+                let _ = ask.send(wanted);
             }
         }
         // Nobody looks anymore.
@@ -181,7 +362,7 @@ pub fn look(clip: &Path) {
     let watching = unsafe {
         let _ = SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        MFStartup(MF_VERSION, MFSTARTUP_FULL).and_then(|_| watch(clip, &asked))
+        MFStartup(MF_VERSION, MFSTARTUP_FULL).and_then(|_| watch(clip, width.max(WIDE), &asked))
     };
     if let Err(e) = watching {
         crate::log(&format!("Trim: {}", e.message()));
@@ -205,7 +386,7 @@ struct Pictures {
 
 const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
 
-unsafe fn open(clip: &Path, chip: bool) -> Result<Pictures> {
+unsafe fn open(clip: &Path, chip: bool, widest: u32) -> Result<Pictures> {
     unsafe {
         let mut attributes = None;
         MFCreateAttributes(&mut attributes, 4)?;
@@ -231,7 +412,7 @@ unsafe fn open(clip: &Path, chip: bool) -> Result<Pictures> {
         let (size, rate) = (native.GetUINT64(&MF_MT_FRAME_SIZE)?, native.GetUINT64(&MF_MT_FRAME_RATE)?);
         let (width, height) = ((size >> 32) as u32, size as u32);
         // Never made bigger. Video needs even sizes.
-        let to = width.min(WIDEST);
+        let to = width.min(widest);
         let (to, high) = (to & !1, (height as u64 * to as u64 / width.max(1) as u64) as u32 & !1);
         let rgb = MFCreateMediaType()?;
         rgb.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
@@ -292,16 +473,178 @@ impl Pictures {
     }
 }
 
+/// Tells when the player is ready, or that it can't play the clip.
+struct Ready(std::sync::mpsc::Sender<bool>);
+
+implement_decl! {
+    impl Ready as Ready_Impl: [IMFMediaEngineNotify]
+}
+
+impl IMFMediaEngineNotify_Impl for Ready_Impl {
+    fn EventNotify(&self, event: u32, _: usize, _: u32) -> Result<()> {
+        match MF_MEDIA_ENGINE_EVENT(event as i32) {
+            MF_MEDIA_ENGINE_EVENT_CANPLAY => drop(self.0.send(true)),
+            MF_MEDIA_ENGINE_EVENT_ERROR => drop(self.0.send(false)),
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+/// Windows' own player, which keeps the picture and the sound together and draws by itself.
+struct Player {
+    engine: IMFMediaEngineEx,
+    /// Its video, for the other process. Every question for it makes another handle, and there is none until it plays.
+    video: std::cell::OnceCell<HANDLE>,
+}
+
+impl Player {
+    unsafe fn new(clip: &Path) -> Result<Self> {
+        unsafe {
+            let device = video::create_device(None)?.0;
+            let (mut token, mut manager) = (0, None);
+            MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
+            let manager = manager.unwrap();
+            manager.ResetDevice(&device, token)?;
+            if game::current().is_some() {
+                // The game goes first.
+                let _ = device.cast::<IDXGIDevice>()?.SetGPUThreadPriority(-7);
+            }
+            let (ready, wait) = channel();
+            let notify: IMFMediaEngineNotify = Ready(ready).into();
+            let mut attributes = None;
+            MFCreateAttributes(&mut attributes, 3)?;
+            let attributes = attributes.unwrap();
+            attributes.SetUnknown(&MF_MEDIA_ENGINE_CALLBACK, &notify)?;
+            attributes.SetUnknown(&MF_MEDIA_ENGINE_DXGI_MANAGER, &manager)?;
+            attributes.SetUINT32(&MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM.0 as u32)?;
+            let factory: IMFMediaEngineClassFactory = CoCreateInstance(&CLSID_MFMediaEngineClassFactory, None, CLSCTX_INPROC_SERVER)?;
+            let engine: IMFMediaEngineEx = factory.CreateInstance(0, &attributes)?.cast()?;
+            engine.SetSource(&BSTR::from(clip.to_string_lossy().as_ref()))?;
+            if !wait.recv_timeout(Duration::from_secs(10)).unwrap_or(false) {
+                let _ = engine.Shutdown();
+                return Err(MF_E_INVALIDMEDIATYPE.into());
+            }
+            engine.EnableWindowlessSwapchainMode(true)?;
+            Ok(Player { engine, video: Default::default() })
+        }
+    }
+
+    fn video(&self) -> Option<HANDLE> {
+        if self.video.get().is_none() {
+            let video = unsafe { self.engine.GetVideoSwapchainHandle() }.ok().filter(|v| !v.is_invalid())?;
+            let _ = self.video.set(video);
+        }
+        self.video.get().copied()
+    }
+
+    /// Makes the video as big as fits in a box. Returns its size.
+    unsafe fn fit(&self, (width, height): (i32, i32)) -> Result<(i32, i32)> {
+        unsafe {
+            let (mut wide, mut high) = (0, 0);
+            self.engine.GetNativeVideoSize(Some(&mut wide), Some(&mut high))?;
+            let size = fit((wide, high), (width, height));
+            self.engine.UpdateVideoStream(None, Some(&RECT { left: 0, top: 0, right: size.0, bottom: size.1 }), None)?;
+            Ok(size)
+        }
+    }
+
+    /// Plays a part. Returns where it stopped, and what was asked for, unless it came to the end.
+    unsafe fn play(&self, from: i64, to: i64, room: Option<(i32, i32)>, asked: &Receiver<Ask>) -> Result<(i64, Option<Ask>)> {
+        unsafe {
+            self.engine.SetCurrentTime(from as f64 / SECOND as f64)?;
+            self.engine.Play()?;
+            let (mut size, mut told) = (room.map(|room| self.fit(room)).transpose()?, std::time::Instant::now());
+            loop {
+                let wanted = asked.recv_timeout(Duration::from_millis(10));
+                let at = ((self.engine.GetCurrentTime() * SECOND as f64) as i64).min(to);
+                match wanted {
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Ok(Ask::Size(width, height)) => size = Some(self.fit((width, height))?),
+                    wanted => {
+                        self.engine.Pause()?;
+                        return Ok((at, Some(wanted.unwrap_or(Ask::Pause))));
+                    }
+                }
+                if let Ok(error) = self.engine.GetError() {
+                    drop(error);
+                    return Err(MF_E_INVALIDMEDIATYPE.into());
+                }
+                if self.engine.IsSeeking().as_bool() {
+                    continue;
+                }
+                if at >= to || self.engine.IsEnded().as_bool() {
+                    self.engine.Pause()?;
+                    return Ok((to, None));
+                }
+                // Not before the first new picture is there.
+                if let Some((width, height)) = size
+                    && at > from
+                    && told.elapsed() >= Duration::from_millis(30)
+                    && let Some(video) = self.video()
+                {
+                    told = std::time::Instant::now();
+                    send([PLAYS, at, (width as i64) << 32 | height as i64, video.0 as i64, 0], &[])?;
+                }
+            }
+        }
+    }
+}
+
+/// The biggest size in a box with the same shape.
+fn fit((width, height): (u32, u32), (most, high): (i32, i32)) -> (i32, i32) {
+    let (width, height) = (width.max(1) as f64, height.max(1) as f64);
+    let scale = (most as f64 / width).min(high as f64 / height);
+    ((width * scale).round() as i32, (height * scale).round() as i32)
+}
+
 /// Opens the clip and shows what is asked for. Only the newest question counts.
-unsafe fn watch(clip: &Path, asked: &Receiver<(End, i64)>) -> Result<()> {
-    let mut pictures = unsafe { open(clip, true).ok().filter(|p| p.size.is_some()).map_or_else(|| open(clip, false), Ok)? };
+unsafe fn watch(clip: &Path, widest: u32, asked: &Receiver<Ask>) -> Result<()> {
+    let mut pictures = unsafe { open(clip, true, widest).ok().filter(|p| p.size.is_some()).map_or_else(|| open(clip, false, widest), Ok)? };
     send([OPENED, pictures.length, pictures.size.is_none() as i64, 0, 0], &[])?;
     let mut chip = pictures.device.is_some();
-    let mut question = Some((End::Start, 0));
+    let mut question = Some(Ask::Look(End::Start, 0));
+    let mut player = None;
+    // Of the box for the video.
+    let mut room = None;
     loop {
-        let Some((end, time)) = question.take().or_else(|| asked.recv().ok()) else { return Ok(()) };
+        let Some(wanted) = question.take().or_else(|| asked.recv().ok()) else { return Ok(()) };
         // More may have come while the last picture was made.
-        let (end, time) = asked.try_iter().last().unwrap_or((end, time));
+        let mut newest = None;
+        for wanted in std::iter::once(wanted).chain(asked.try_iter()) {
+            match wanted {
+                Ask::Size(width, height) => room = Some((width, height)),
+                _ => newest = Some(wanted),
+            }
+        }
+        let Some(wanted) = newest else { continue };
+        let mut played = false;
+        let (end, time) = match wanted {
+            Ask::Look(end, time) => (end, time),
+            Ask::Pause | Ask::Size(..) => continue,
+            Ask::Play(from, to) => {
+                let done = unsafe { player.take().map_or_else(|| Player::new(clip), Ok).and_then(|p| p.play(from, to, room, asked).map(|done| (p, done))) };
+                match done {
+                    Ok((p, (at, next))) => {
+                        player = Some(p);
+                        if next.is_none() {
+                            send([PLAYED, 0, 0, 0, 0], &[])?;
+                        } else if next != Some(Ask::Pause) {
+                            question = next;
+                            continue;
+                        }
+                        played = true;
+                        (End::Stop, at)
+                    }
+                    Err(e) => {
+                        crate::log(&format!("Trim: can't play: {} ({:#010x})", e.message(), e.code().0));
+                        send([PLAYED, 0, 1, 0, 0], &[])?;
+                        played = true;
+                        (End::Stop, from)
+                    }
+                }
+            }
+        };
         let mut look = || -> Result<()> {
             pictures.seek(time)?;
             let mut last = None;
@@ -310,7 +653,7 @@ unsafe fn watch(clip: &Path, asked: &Receiver<(End, i64)>) -> Result<()> {
                     return pictures.show(STARTS, time, at.min(time), &sample);
                 }
                 // The keyframe first, so there is something to see while dragging.
-                if last.is_none() {
+                if last.is_none() && !played {
                     pictures.show(SHOWS, 0, 0, &sample)?;
                 }
                 last = Some(sample);
@@ -331,8 +674,8 @@ unsafe fn watch(clip: &Path, asked: &Receiver<(End, i64)>) -> Result<()> {
             // Some video chips say they can and then don't.
             crate::log(&format!("Trim: without the video chip, because: {}", e.message()));
             chip = false;
-            pictures = unsafe { open(clip, false)? };
-            question = Some((end, time));
+            pictures = unsafe { open(clip, false, widest)? };
+            question = Some(Ask::Look(end, time));
         }
     }
 }
@@ -533,6 +876,15 @@ mod tests {
         std::fs::remove_dir_all(&folder).unwrap();
     }
 
+    #[test]
+    fn questions_are_read() {
+        assert_eq!(Ask::read("start 5"), Some(Ask::Look(End::Start, 5)));
+        assert_eq!(Ask::read("play 5 90"), Some(Ask::Play(5, 90)));
+        assert_eq!(Ask::read("pause"), Some(Ask::Pause));
+        assert_eq!(fit((1440, 1080), (1600, 900)), (1200, 900));
+        assert!(["", "play 5", "stop x", "jump 3"].iter().all(|l| Ask::read(l).is_none()));
+    }
+
     /// CRUST_CLIP, CRUST_START and CRUST_STOP in seconds. Makes the new clip next to it.
     #[test]
     #[ignore = "needs a clip"]
@@ -548,16 +900,25 @@ mod tests {
         let bytes = |m: Message| m.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>();
         let sent = [bytes([OPENED, 900, 0, 0, 0]), bytes([STARTS, 70, 60, 2, 1]), vec![9; 8], bytes([STARTS, 80, 60, 0, 0])].concat();
         let view = Mutex::new(View { start: 70, ..Default::default() });
-        receive(&sent[..], &view, || {});
+        receive(&sent[..], &view, |_| {});
         let v = view.lock().unwrap();
         // The last one is about a start that was left again.
         assert_eq!((v.length, v.stop, v.start, v.picture.is_some(), v.failed), (900, 900, 60, true, false));
         drop(v);
         let view = Mutex::new(View { start: 70, held: true, ..Default::default() });
-        receive(&sent[..], &view, || {});
+        receive(&sent[..], &view, |_| {});
         assert_eq!(view.lock().unwrap().start, 70, "it stays under the mouse");
+        let sent = [bytes([PLAYS, 40, (16 << 32) | 9, 77, 0]), bytes([PLAYED, 0, 0, 0, 0]), bytes([PLAYS, 50, 0, 0, 0])].concat();
+        let view = Mutex::new(View { length: 900, playing: true, ..Default::default() });
+        receive(&sent[..40], &view, |_| {});
+        let (at, video) = { let v = view.lock().unwrap(); (v.at, v.video) };
+        assert_eq!((at, video), (Some(40), Some((77, [16, 9]))));
+        receive(&sent[40..], &view, |_| {});
+        let v = view.lock().unwrap();
+        assert_eq!((v.playing, v.at), (false, None), "a late picture doesn't start it again");
+        drop(v);
         let view = Mutex::new(View::default());
-        receive(&[][..], &view, || {});
+        receive(&[][..], &view, |_| {});
         assert!(view.lock().unwrap().failed);
     }
 }

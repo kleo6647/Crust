@@ -47,6 +47,8 @@ pub enum Next {
     /// The picture is another one than before.
     New,
     Same,
+    /// Only the mouse moved.
+    Mouse,
     /// The screen has another size now.
     Changed,
 }
@@ -132,19 +134,26 @@ impl Duplicate {
                 self.mouse.at = info.PointerPosition.Position;
             }
             if info.PointerShapeBufferSize > 0 {
-                self.mouse.load(&self.device, source, info.PointerShapeBufferSize)?;
+                let mut data = vec![0u8; info.PointerShapeBufferSize as usize];
+                let (mut needed, mut about) = (0, DXGI_OUTDUPL_POINTER_SHAPE_INFO::default());
+                source.GetFramePointerShape(data.len() as u32, data.as_mut_ptr() as _, &mut needed, &mut about)?;
+                self.mouse.load(&self.device, &about, &data)?;
             }
             let screen: ID3D11Texture2D = screen.ok_or_else(|| Error::from(E_POINTER))?.cast()?;
             self.context.CopyResource(&self.picture, &screen);
             if self.with_mouse && self.mouse.visible {
                 self.mouse.draw(&self.context, &self.target);
             }
-            Ok(if info.LastPresentTime != 0 || info.LastMouseUpdateTime != 0 { Next::New } else { Next::Same })
+            Ok(match () {
+                _ if info.LastPresentTime != 0 => Next::New,
+                _ if info.LastMouseUpdateTime != 0 => Next::Mouse,
+                _ => Next::Same,
+            })
         }
     }
 }
 
-fn texture(device: &ID3D11Device, width: u32, height: u32, bind: D3D11_BIND_FLAG, pixels: Option<&[u32]>) -> Result<ID3D11Texture2D> {
+pub fn texture(device: &ID3D11Device, width: u32, height: u32, bind: D3D11_BIND_FLAG, pixels: Option<&[u32]>) -> Result<ID3D11Texture2D> {
     let desc = D3D11_TEXTURE2D_DESC {
         Width: width,
         Height: height,
@@ -161,36 +170,38 @@ fn texture(device: &ID3D11Device, width: u32, height: u32, bind: D3D11_BIND_FLAG
     Ok(texture.unwrap())
 }
 
-struct Mouse {
-    visible: bool,
+/// How much of a shape and of the picture under it is used.
+pub fn blend(device: &ID3D11Device, source: D3D11_BLEND, screen: D3D11_BLEND) -> Result<ID3D11BlendState> {
+    let mut desc = D3D11_BLEND_DESC::default();
+    desc.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
+        BlendEnable: true.into(),
+        SrcBlend: source,
+        DestBlend: screen,
+        BlendOp: D3D11_BLEND_OP_ADD,
+        SrcBlendAlpha: D3D11_BLEND_ZERO,
+        DestBlendAlpha: D3D11_BLEND_ONE,
+        BlendOpAlpha: D3D11_BLEND_OP_ADD,
+        RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
+    };
+    let mut state = None;
+    unsafe { device.CreateBlendState(&desc, Some(&mut state))? };
+    Ok(state.unwrap())
+}
+
+pub struct Mouse {
+    pub visible: bool,
     /// Its left top corner on the screen.
-    at: POINT,
-    size: (u32, u32),
+    pub at: POINT,
+    pub size: (u32, u32),
     /// What covers the screen, and what turns its colours around, like the text cursor.
-    shapes: [Option<ID3D11ShaderResourceView>; 2],
-    blends: [ID3D11BlendState; 2],
-    corner: ID3D11VertexShader,
+    pub shapes: [Option<ID3D11ShaderResourceView>; 2],
+    pub blends: [ID3D11BlendState; 2],
+    pub corner: ID3D11VertexShader,
     pixel: ID3D11PixelShader,
 }
 
 impl Mouse {
-    fn new(device: &ID3D11Device) -> Result<Self> {
-        let blend = |source, screen| -> Result<ID3D11BlendState> {
-            let mut desc = D3D11_BLEND_DESC::default();
-            desc.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
-                BlendEnable: true.into(),
-                SrcBlend: source,
-                DestBlend: screen,
-                BlendOp: D3D11_BLEND_OP_ADD,
-                SrcBlendAlpha: D3D11_BLEND_ZERO,
-                DestBlendAlpha: D3D11_BLEND_ONE,
-                BlendOpAlpha: D3D11_BLEND_OP_ADD,
-                RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
-            };
-            let mut state = None;
-            unsafe { device.CreateBlendState(&desc, Some(&mut state))? };
-            Ok(state.unwrap())
-        };
+    pub fn new(device: &ID3D11Device) -> Result<Self> {
         let (mut corner, mut pixel) = (None, None);
         unsafe {
             device.CreateVertexShader(&compile(SHADER, s!("corner"), s!("vs_4_0"))?, None, Some(&mut corner))?;
@@ -201,17 +212,14 @@ impl Mouse {
             at: POINT::default(),
             size: (0, 0),
             shapes: [None, None],
-            blends: [blend(D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_INV_SRC_ALPHA)?, blend(D3D11_BLEND_INV_DEST_COLOR, D3D11_BLEND_INV_SRC_COLOR)?],
+            blends: [blend(device, D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_INV_SRC_ALPHA)?, blend(device, D3D11_BLEND_INV_DEST_COLOR, D3D11_BLEND_INV_SRC_COLOR)?],
             corner: corner.unwrap(),
             pixel: pixel.unwrap(),
         })
     }
 
-    fn load(&mut self, device: &ID3D11Device, source: &IDXGIOutputDuplication, size: u32) -> Result<()> {
-        let mut data = vec![0u8; size as usize];
-        let (mut needed, mut about) = (0, DXGI_OUTDUPL_POINTER_SHAPE_INFO::default());
-        unsafe { source.GetFramePointerShape(size, data.as_mut_ptr() as _, &mut needed, &mut about)? };
-        let (height, layers) = layers(&about, &data);
+    pub fn load(&mut self, device: &ID3D11Device, about: &DXGI_OUTDUPL_POINTER_SHAPE_INFO, data: &[u8]) -> Result<()> {
+        let (height, layers) = layers(about, data);
         self.size = (about.Width, height);
         self.shapes = [None, None];
         for (shape, pixels) in self.shapes.iter_mut().zip(layers) {
@@ -224,7 +232,7 @@ impl Mouse {
         Ok(())
     }
 
-    fn draw(&self, c: &ID3D11DeviceContext, target: &ID3D11RenderTargetView) {
+    pub fn draw(&self, c: &ID3D11DeviceContext, target: &ID3D11RenderTargetView) {
         let area = D3D11_VIEWPORT {
             TopLeftX: self.at.x as f32,
             TopLeftY: self.at.y as f32,
