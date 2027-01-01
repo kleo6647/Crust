@@ -36,6 +36,11 @@ pub fn choose(file: &str) {
     *CHOSEN.lock().unwrap() = file.into();
 }
 
+/// Whether this file is the only game that is recorded.
+pub fn is_chosen(file: &str) -> bool {
+    !file.is_empty() && *CHOSEN.lock().unwrap() == file
+}
+
 /// Like `current`, but when one game was chosen only that one, also in a window.
 pub fn recorded() -> Option<Game> {
     let chosen = CHOSEN.lock().unwrap().clone();

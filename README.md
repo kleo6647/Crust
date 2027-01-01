@@ -143,7 +143,7 @@ The CPU and FPS numbers are from an older version. Your PC and game will give di
 - It uses the video encoder of your graphics card, so NVIDIA, AMD and Intel should all work. Only NVIDIA has been tested. There Crust asks the driver directly, which takes less work, and on other cards it goes through Windows.
 - In some fullscreen games, such as older ones with OpenGL, the mouse can be missing for about 2 seconds after the game starts.
 - The sharpest Discord copy (1080p 60 FPS) needs an NVIDIA card with B-frames for HEVC. Others get 1080p 30 FPS or 720p.
-- The Discord status is on at first, so your friends see which game you play. Turn it off in *Settings*, under *Discord*. Crust only tells the Discord app on your PC, and Discord loads the picture of the game.
+- The Discord status is on at first, so your friends see which game you play. A game that Crust doesn't know shows as *A game*, unless you chose it under *What to record*, because the title of an unknown app could be private. Turn it off in *Settings*, under *Discord*. Crust only tells the Discord app on your PC, and Discord loads the picture of the game.
 - Clips longer than about 6 minutes do not fit into a Discord copy.
 - Discord copies are deleted after a day. The clips themselves stay until you delete them.
 

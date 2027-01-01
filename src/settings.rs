@@ -285,7 +285,7 @@ fn about(item: Item) -> Option<&'static str> {
         DesktopFolder => "Puts clips made without a game in a folder named Desktop, instead of loose between your game folders.",
         DiscordFormat => "H.264 plays for almost everyone. HEVC looks sharper, but some of your friends may see no video or a frozen picture.",
         DiscordVolume => "How loud your friends are in your clips, with Game + Discord.",
-        Status => "Your Discord profile shows which game you play and that Crust is on, with a picture of the game if Discord has one. Only while you play.",
+        Status => "Your Discord profile shows which game you play and that Crust is on, with a picture of the game if Discord has one. Games that Crust doesn't know show as \"A game\". Only while you play.",
         Boost => "When your PC can't keep up, Crust goes before other apps, so videos skip less. Off leaves more for your game.",
         PcSound => "Game only leaves Discord and music out of your clips while a game is open. Off records just your microphone, if that is on. You still hear everything yourself.",
         Mic => "Adds your voice to your clips.",
