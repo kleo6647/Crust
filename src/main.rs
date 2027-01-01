@@ -8,6 +8,7 @@ mod duplicate;
 mod encoder;
 mod game;
 mod glass;
+mod keys;
 mod menu;
 mod mp4;
 mod nvidia;
@@ -492,6 +493,7 @@ fn hold_hotkeys(window: HWND, playing: bool, keys: &[(usize, &config::Hotkey)]) 
     if PLAYING.replace(playing) == playing {
         return;
     }
+    keys::listen(window, if playing { keys } else { &[] });
     if !playing {
         for id in [SAVE, RECORD, ON_OFF, SMALL, MIC, SHOT] {
             for held in more_held(0) {
@@ -710,7 +712,17 @@ extern "system" fn on_message(window: HWND, message: u32, wparam: WPARAM, lparam
     static TASKBAR_CREATED: OnceLock<u32> = OnceLock::new();
     let taskbar_created = *TASKBAR_CREATED.get_or_init(|| unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) });
     match message {
-        WM_HOTKEY => command(window, wparam.0 % HELD),
+        WM_HOTKEY => {
+            if keys::is_new(wparam.0 % HELD, false) {
+                command(window, wparam.0 % HELD);
+            }
+        }
+        WM_INPUT => {
+            if let Some(id) = keys::heard(lparam) {
+                command(window, id);
+            }
+            return unsafe { DefWindowProcW(window, message, wparam, lparam) };
+        }
         WM_COMMAND => command(window, wparam.0 & 0xFFFF),
         WM_TRAY if lparam.0 as u32 == WM_LBUTTONUP => command(window, SETTINGS),
         WM_TRAY if lparam.0 as u32 == WM_RBUTTONUP => command(window, menu_command(window)),
