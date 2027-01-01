@@ -28,7 +28,7 @@ use windows::core::{HSTRING, Interface, Result, w};
 /// Free Discord accounts can send 20 MB per file since August 2026. A bit less, to be safe.
 const LIMIT: u64 = 19_900_000;
 /// Added to the name of the clip.
-const MARK: &str = " Discord";
+pub const MARK: &str = " Discord";
 /// Added to that until the copy is complete.
 const PART: &str = " part";
 const KEEP: Duration = Duration::from_secs(24 * 60 * 60);
@@ -66,9 +66,10 @@ pub fn run(folder: &Path, volume: u32, hevc: bool, clip: Option<PathBuf>) {
     let _ = toast.join();
 }
 
-/// Every file of a kind in the folder and the folders of the games in it, with the time it was last written.
-fn files(folder: &Path, kind: &str) -> Vec<(SystemTime, PathBuf, u64)> {
-    fn look(folder: &Path, kind: &str, deeper: bool, found: &mut Vec<(SystemTime, PathBuf, u64)>) {
+/// Every file of a kind in the folder and the folders of the games in it, with the time it was last written and when
+/// it was created.
+fn files(folder: &Path, kind: &str) -> Vec<(SystemTime, SystemTime, PathBuf, u64)> {
+    fn look(folder: &Path, kind: &str, deeper: bool, found: &mut Vec<(SystemTime, SystemTime, PathBuf, u64)>) {
         for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
             let (path, Ok(info)) = (entry.path(), entry.metadata()) else { continue };
             if info.is_dir() {
@@ -76,7 +77,7 @@ fn files(folder: &Path, kind: &str) -> Vec<(SystemTime, PathBuf, u64)> {
                     look(&path, kind, false, found);
                 }
             } else if let (true, Ok(time)) = (path.extension().is_some_and(|e| e.eq_ignore_ascii_case(kind)), info.modified()) {
-                found.push((time, path, info.len()));
+                found.push((time, info.created().unwrap_or(time), path, info.len()));
             }
         }
     }
@@ -90,27 +91,27 @@ pub fn copy_name(clip: &Path) -> PathBuf {
     clip.with_file_name(format!("{}{MARK}.mp4", clip.file_stem().unwrap_or_default().to_string_lossy()))
 }
 
-/// Newest first with their size in bytes, without the copies.
-pub fn clips(folder: &Path) -> Vec<(PathBuf, u64)> {
+/// Newest first with their size in bytes and when they were created, without the copies.
+pub fn clips(folder: &Path) -> Vec<(PathBuf, u64, SystemTime)> {
     let mut found = files(folder, "mp4");
-    found.retain(|(_, path, _)| !path.file_stem().is_some_and(|n| n.to_string_lossy().contains(MARK)));
+    found.retain(|(_, _, path, _)| !path.file_stem().is_some_and(|n| n.to_string_lossy().contains(MARK)));
     newest_first(found)
 }
 
 /// The same for screenshots.
-pub fn screenshots(folder: &Path) -> Vec<(PathBuf, u64)> {
+pub fn screenshots(folder: &Path) -> Vec<(PathBuf, u64, SystemTime)> {
     newest_first(files(folder, "png"))
 }
 
-fn newest_first(mut found: Vec<(SystemTime, PathBuf, u64)>) -> Vec<(PathBuf, u64)> {
-    found.sort();
-    found.into_iter().rev().map(|f| (f.1, f.2)).collect()
+fn newest_first(mut found: Vec<(SystemTime, SystemTime, PathBuf, u64)>) -> Vec<(PathBuf, u64, SystemTime)> {
+    found.sort_by(|a, b| (a.0, &a.2, a.3).cmp(&(b.0, &b.2, b.3)));
+    found.into_iter().rev().map(|f| (f.2, f.3, f.1)).collect()
 }
 
 /// Deletes copies that were not used for a day: Discord has its own by then. A copy stays if its clip is gone, because
 /// then it is all that is left, and that also leaves alone files that only happen to be named like a copy.
 pub fn clean_up(folder: &Path) {
-    for (time, path, _) in files(folder, "mp4") {
+    for (time, _, path, _) in files(folder, "mp4") {
         let name = path.file_stem().unwrap_or_default().to_string_lossy();
         let Some(clip) = name.strip_suffix(MARK).or_else(|| name.strip_suffix(PART)?.strip_suffix(MARK)) else { continue };
         if time.elapsed().is_ok_and(|age| age > KEEP) && path.with_file_name(format!("{clip}.mp4")).exists() {
@@ -545,7 +546,7 @@ mod tests {
     #[test]
     #[ignore]
     fn formats_of_real_clips() {
-        for (clip, size) in clips(Path::new(&std::env::var("CRUST_CLIPS").unwrap())) {
+        for (clip, size, _) in clips(Path::new(&std::env::var("CRUST_CLIPS").unwrap())) {
             let start = std::time::Instant::now();
             println!("{}|{}|{size}|{:?}", clip.display(), if is_hevc(&clip) { "hevc" } else { "h264" }, start.elapsed());
         }
