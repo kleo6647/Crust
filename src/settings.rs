@@ -118,6 +118,7 @@ const BITRATES: std::ops::RangeInclusive<u32> = 1..=150;
 const QUALITIES: [(u32, &str); 5] =
     [(5, "Very low"), (10, "Low"), (20, "Medium"), (28, "High"), (50, "Very high")];
 const STORAGES: [&str; 2] = ["RAM", "Drive"];
+const SOURCES: [&str; 2] = ["Display", "Window"];
 /// The first one is H.264, the second HEVC.
 const DISCORD_FORMATS: [&str; 2] = ["H.264 (plays everywhere)", "HEVC (sharper)"];
 const PC_SOUNDS: [&str; 4] = ["Everything", "Game + Discord", "Game only", "Off"];
@@ -144,6 +145,9 @@ enum Item {
     Mouse,
     Length,
     Quality,
+    /// A display or a window.
+    Source,
+    /// Which one.
     Monitor,
     Resolution,
     Rate,
@@ -214,7 +218,7 @@ enum Item {
 use Item::*;
 
 /// Every control, its page and its clickable area (left, top, right, bottom), in Tab order.
-const ITEMS: [(Item, usize, [i32; 4]); 52] = [
+const ITEMS: [(Item, usize, [i32; 4]); 53] = [
     (Page(RECORDING), ALL, [10, 64, 158, 100]),
     (Page(CLIPS), ALL, [10, 102, 158, 138]),
     (Page(SCREENSHOTS), ALL, [10, 140, 158, 176]),
@@ -224,7 +228,8 @@ const ITEMS: [(Item, usize, [i32; 4]); 52] = [
     (Page(HELP), ALL, [10, 292, 158, 328]),
     (Length, RECORDING, [206, 136, 586, 160]),
     (Storage, RECORDING, [426, 168, 586, 196]),
-    (Monitor, RECORDING, [316, 242, 586, 270]),
+    (Source, RECORDING, [316, 242, 394, 270]),
+    (Monitor, RECORDING, [400, 242, 586, 270]),
     (Stretch, RECORDING, [550, 282, 586, 310]),
     (Mouse, RECORDING, [550, 322, 586, 350]),
     (Bitrate, RECORDING, [206, 424, 586, 448]),
@@ -275,7 +280,7 @@ fn about(item: Item) -> Option<&'static str> {
         Length => "How much of your game is saved when you press the save key. Longer takes more room.",
         Bitrate => "Higher looks sharper, but makes bigger files and takes more room.",
         Quality => "Quick choices for the bit rate above. Constant gives every picture the same quality, so calm scenes take less room. It needs an NVIDIA card.",
-        Monitor => "Only my game leaves your desktop, chats and pop-ups out of your clips. To always record the same game, open it first and pick it here.",
+        Source => "Display records all of a monitor. Window records only your game, so your desktop, chats and pop-ups stay out of your clips. To always record the same game, open it first, then pick it.",
         Resolution => "The size of the video. In-game keeps the size your game runs at. Custom lets you type one.",
         Rate => "How smooth the video is, in pictures a second. 60 is good for most games. Higher is heavier for your PC.",
         Stretch => "Stretches the picture over the whole video, so there are no black bars.",
@@ -373,7 +378,7 @@ impl Layout {
         }
         let [l, t, r, b] = ITEMS.iter().find(|(i, ..)| *i == item).unwrap().2;
         match item {
-            Page(_) => [l, t, r, b],
+            Page(_) | Source => [l, t, r, b],
             Games if self.shots => [l + 58, t, r + dx, b],
             Save | Cancel => [l + dx, t + dy, r + dx, b + dy],
             // These get wider.
@@ -442,7 +447,7 @@ struct Draft {
     microphones: Vec<(String, String)>,
     outputs: Vec<(String, String)>,
     monitors: Vec<(String, String)>,
-    /// The open games, which can be recorded alone.
+    /// The open games and apps, which can be recorded alone.
     open: Vec<(String, String)>,
 }
 
@@ -466,21 +471,25 @@ impl Draft {
             }
             MicFile => return named(SEPARATE.map(|s| s.1.into()).into()),
             Storage => return named(STORAGES.map(String::from).into()),
+            Source => return named(SOURCES.map(String::from).into()),
             DiscordFormat => return named(DISCORD_FORMATS.map(String::from).into()),
             PcSound => return named(PC_SOUNDS.map(String::from).into()),
             Rate => return (RATES.map(|n| (n.to_string(), format!("{n} FPS"))).into(), c.fps.to_string()),
-            Monitor => {
-                // With one monitor there is nothing to pick between them, unless it was picked before.
-                let many = self.monitors.len() > 1;
-                let all = [("", self.main_name()), (ACTIVE, PLAYING_ON), (GAME, ONLY_GAME)];
-                let all = all.into_iter().filter(|(id, _)| many || *id != ACTIVE || c.monitor == ACTIVE).map(|(id, name)| (id.into(), name.into()));
-                let monitors = self.monitors.iter().filter(|m| many || m.0 == c.monitor).cloned();
+            Monitor if config::only_window(&c.monitor) => {
                 // The chosen one stays on the list while it is closed. The title of a game can change, its file doesn't.
                 let chosen = config::chosen(&c.monitor);
                 let open = self.open.iter().filter(|g| chosen.is_none_or(|(file, _)| file != g.0));
                 let one = chosen.map(|(file, name)| (file.to_string(), name.to_string())).into_iter().chain(open.cloned());
                 let one = one.map(|(file, name)| (format!("game:{file}/{name}"), name));
-                return (all.chain(one).chain(monitors).collect(), c.monitor.clone());
+                return (std::iter::once((GAME.into(), ANY_GAME.into())).chain(one).collect(), c.monitor.clone());
+            }
+            Monitor => {
+                // With one monitor there is nothing to pick between them, unless it was picked before.
+                let many = self.monitors.len() > 1;
+                let all = [("", self.main_name()), (ACTIVE, PLAYING_ON)];
+                let all = all.into_iter().filter(|(id, _)| many || *id != ACTIVE || c.monitor == ACTIVE).map(|(id, name)| (id.into(), name.into()));
+                let monitors = self.monitors.iter().filter(|m| many || m.0 == c.monitor).cloned();
+                return (all.chain(monitors).collect(), c.monitor.clone());
             }
             PcDevice => ("Windows default", &self.outputs, &c.output_device),
             _ => ("Windows default", &self.microphones, &c.mic_device),
@@ -509,6 +518,8 @@ impl Draft {
             Storage => self.config.drive = id == STORAGES[1],
             DiscordFormat => self.config.discord_hevc = id == DISCORD_FORMATS[1],
             PcSound => set_pc_sound(&mut self.config, PC_SOUNDS.iter().position(|s| *s == id).unwrap_or(0)),
+            Source if config::only_window(&self.config.monitor) != (id == SOURCES[1]) => self.config.monitor = if id == SOURCES[1] { GAME } else { "" }.into(),
+            Source => {}
             Monitor => self.config.monitor = id.into(),
             PcDevice => self.config.output_device = id.into(),
             _ => self.config.mic_device = id.into(),
@@ -517,6 +528,9 @@ impl Draft {
 
     /// Moves a value one step, for the arrow keys.
     fn step(&mut self, item: Item, up: bool) {
+        if item == Source {
+            return self.choose(item, SOURCES[up as usize]);
+        }
         if item == Monitor {
             let (all, now) = self.choices(item);
             let at = all.iter().position(|c| c.0 == now).unwrap_or(0);
@@ -608,7 +622,7 @@ impl Draft {
             MicDevice => device_name(&self.microphones, &c.mic_device),
             Monitor if c.monitor.is_empty() => self.main_name().into(),
             Monitor if c.monitor == ACTIVE => PLAYING_ON.into(),
-            Monitor if c.monitor == GAME => ONLY_GAME.into(),
+            Monitor if c.monitor == GAME => ANY_GAME.into(),
             Monitor => config::chosen(&c.monitor).map_or_else(|| device_name(&self.monitors, &c.monitor), |(_, name)| name.into()),
             MicFile => SEPARATE[c.apart as usize].1.into(),
             DiscordVolume => format!("{}%", c.discord_volume),
@@ -622,6 +636,7 @@ impl Draft {
             }
             Rate => format!("{} FPS", c.fps),
             PcSound => PC_SOUNDS[pc_sound(c)].into(),
+            Source => SOURCES[config::only_window(&c.monitor) as usize].into(),
             Storage => STORAGES[c.drive as usize].into(),
             DiscordFormat => DISCORD_FORMATS[c.discord_hevc as usize].into(),
             Resolution => size_name(c.video_size),
@@ -648,7 +663,7 @@ fn device_name(list: &[(String, String)], id: &str) -> String {
 }
 
 const PLAYING_ON: &str = "Monitor I'm playing on";
-const ONLY_GAME: &str = "Only my game";
+const ANY_GAME: &str = "Game detected";
 
 /// Which of the choices for the sound of the PC is set.
 fn pc_sound(c: &Config) -> usize {
@@ -1725,7 +1740,8 @@ impl Painter<'_> {
                 }
                 self.slider(Bitrate, if draft.config.quality > 0 { "Highest bit rate" } else { "Bit rate" }, &draft, None);
                 self.dropdown(Quality, "Quality", true, &draft);
-                self.dropdown(Monitor, "What to record", true, &draft);
+                self.dropdown(Source, "Capture", true, &draft);
+                self.dropdown_value(Monitor, &draft.label(Monitor), draft.choices(Monitor).0.len() > 1 || config::only_window(&draft.config.monitor));
                 self.dropdown(Resolution, "Resolution", true, &draft);
                 self.dropdown(Rate, "Frame rate", true, &draft);
                 // The game's own size has nothing to stretch.
@@ -1964,19 +1980,22 @@ impl Form {
             Monitor => {
                 self.look_for_monitors();
                 // So the list fits on the screen.
-                self.draft.borrow_mut().open = crate::game::open().into_iter().take(10).collect();
+                self.draft.borrow_mut().open = crate::game::open().into_iter().take(18).collect();
             }
             MicDevice | PcDevice => self.look_for_sound_devices(),
             _ => {}
         }
         let (all, current) = self.draft.borrow().choices(item);
+        if item == Monitor && all.len() == 1 && all[0].0 != GAME {
+            return;
+        }
         if let Some(n) = self.pick(item, &all, &current) {
             if item == Resolution && all[n].0 == CUSTOM {
                 self.typed.replace(Some(String::new()));
                 return self.focus.set(Some(item));
             }
             self.draft.borrow_mut().choose(item, &all[n].0);
-            if item == Monitor {
+            if matches!(item, Source | Monitor) {
                 self.look_for_hdr();
             }
         }
@@ -2028,7 +2047,10 @@ impl Form {
                 others::end(apps);
                 self.closing.set(Closing::ObsEnded);
             }
-            (Others::Xbox, _) => return crate::open("ms-settings:gaming-gamedvr".as_ref()),
+            (Others::Xbox, _) => {
+                crate::open("ms-settings:gaming-gamedvr".as_ref());
+                return;
+            }
             (Others::Nvidia, _) => {
                 *self.error.borrow_mut() = "Only NVIDIA's own menu can turn off Instant Replay. Press Alt+Z.".into();
                 return;
@@ -2490,7 +2512,8 @@ impl Form {
             }
             Play(n) => {
                 let clip = self.clips.borrow()[n].clone();
-                crate::open(&clip);
+                let opened = crate::open(&clip);
+                *self.error.borrow_mut() = if opened { String::new() } else { "Windows could not open this clip. Click Trim to watch it here.".into() };
             }
             ForDiscord(n) => {
                 let clip = self.clips.borrow()[n].display().to_string();
@@ -2517,14 +2540,14 @@ impl Form {
             MicDevice if !self.draft.borrow().config.mic => {}
             PcDevice if !self.draft.borrow().config.pc_sound => {}
             MicFile if !self.draft.borrow().config.mic => {}
-            Quality | Resolution | Rate | Monitor | Storage | DiscordFormat | PcSound | MicDevice | PcDevice | MicFile => self.choose(item),
+            Quality | Resolution | Rate | Source | Monitor | Storage | DiscordFormat | PcSound | MicDevice | PcDevice | MicFile => self.choose(item),
             Games => self.choose_game(),
             Recorders => self.close_others(),
             Update => self.update(),
             Report => crate::report::open_page(),
             Log => crate::report::show_log(),
-            Discord => crate::open("https://discord.gg/sveQQ4zybB".as_ref()),
-            Donate => crate::open("https://ko-fi.com/kleowo".as_ref()),
+            Discord => drop(crate::open("https://discord.gg/sveQQ4zybB".as_ref())),
+            Donate => drop(crate::open("https://ko-fi.com/kleowo".as_ref())),
             Hevc => {
                 self.draft.borrow_mut().step(item, true);
                 let missing = self.draft.borrow().config.hevc && !crate::encoder::opens_hevc();
@@ -2629,10 +2652,10 @@ impl Form {
                     self.scroll_to(layout.scroll + by);
                 }
             }
-            (VK_LEFT | VK_RIGHT, Some(item @ (Length | Quality | Monitor | Resolution | Rate | Bitrate | MicVolume | PcVolume | DiscordVolume | OwnVolume | MicDevice | PcDevice | Storage | DiscordFormat | PcSound | MicFile))) => {
+            (VK_LEFT | VK_RIGHT, Some(item @ (Length | Quality | Source | Monitor | Resolution | Rate | Bitrate | MicVolume | PcVolume | DiscordVolume | OwnVolume | MicDevice | PcDevice | Storage | DiscordFormat | PcSound | MicFile))) => {
                 self.draft.borrow_mut().step(item, vk == VK_RIGHT)
             }
-            (VK_SPACE | VK_RETURN, Some(item @ (Page(_) | Quality | Resolution | Storage | DiscordFormat | PcSound | Rate | Monitor | MicDevice | PcDevice | Stretch | Hevc | Mouse | Mic | MicFile | DesktopFolder | Startup | Auto | Status | Boost | SaveKey | RecordKey | OnOffKey | DiscordKey | MicKey | ShotKey | Browse | Recorders | Update | Report | Log | Discord | Donate | Play(_) | Trim(_) | TrimSave | TrimBack | ForDiscord(_) | Delete(_) | DeleteCopy(_) | Select | SelectAll | SelectStop | DeleteSelected | Folder | Games | Cancel | Minimize | Maximize | Close | Save))) => {
+            (VK_SPACE | VK_RETURN, Some(item @ (Page(_) | Quality | Resolution | Storage | DiscordFormat | PcSound | Rate | Source | Monitor | MicDevice | PcDevice | Stretch | Hevc | Mouse | Mic | MicFile | DesktopFolder | Startup | Auto | Status | Boost | SaveKey | RecordKey | OnOffKey | DiscordKey | MicKey | ShotKey | Browse | Recorders | Update | Report | Log | Discord | Donate | Play(_) | Trim(_) | TrimSave | TrimBack | ForDiscord(_) | Delete(_) | DeleteCopy(_) | Select | SelectAll | SelectStop | DeleteSelected | Folder | Games | Cancel | Minimize | Maximize | Close | Save))) => {
                 return self.press(item);
             }
             (VK_RETURN, _) if self.trim.borrow().is_none() => return self.save(),
@@ -2969,7 +2992,7 @@ mod tests {
         for (width, height) in [MIN, (WIDTH, HEIGHT), (1400, 900)] {
             let at = Layout { width, height, scroll: 0, footer: false, shots: false, cut: (0.0, 1.0) };
             for page in [RECORDING, SOUND, HOTKEYS, APP, HELP] {
-                let items: Vec<_> = ITEMS.iter().filter(|(i, p, _)| *p == page && *i != Update).map(|i| i.0).collect();
+                let items: Vec<_> = ITEMS.iter().filter(|(i, p, _)| *p == page && !matches!(i, Update | Monitor)).map(|i| i.0).collect();
                 let areas: Vec<_> = items.iter().flat_map(|i| [at.name_area(*i), at.area(*i)]).collect();
                 assert!(items.iter().all(|i| about(*i).is_some()));
                 for (n, a) in areas.iter().enumerate() {
@@ -3161,7 +3184,7 @@ mod tests {
     #[test]
     fn every_choice_of_a_list_can_be_picked() {
         let mut d = draft();
-        for item in [Quality, Resolution, Storage, DiscordFormat, PcSound, Rate, MicFile, Monitor] {
+        for item in [Quality, Resolution, Storage, DiscordFormat, PcSound, Rate, MicFile, Source, Monitor] {
             for (id, name) in d.choices(item).0.into_iter().filter(|c| c.0 != CUSTOM) {
                 d.choose(item, &id);
                 assert_eq!((d.label(item), d.choices(item).1), (name, id));
@@ -3196,20 +3219,23 @@ mod tests {
     fn lists_start_with_the_one_chosen_in_windows() {
         let mut d = draft();
         d.monitors = vec![("1".into(), "One".into())];
-        assert_eq!(d.choices(Monitor).0, [("", "Whole screen"), (GAME, "Only my game")].map(|(id, name)| (id.into(), name.into())));
-        d.step(Monitor, true);
-        d.step(Monitor, true);
-        assert_eq!(d.label(Monitor), "Only my game");
-        d.step(Monitor, false);
+        let list = |all: &[(&str, &str)]| all.iter().map(|(id, name)| (id.to_string(), name.to_string())).collect::<Vec<_>>();
+        assert_eq!((d.label(Source), d.choices(Monitor).0), ("Display".into(), list(&[("", "Whole screen")])));
+        d.step(Source, true);
+        assert_eq!((d.label(Source), d.choices(Monitor).0), ("Window".into(), list(&[(GAME, "Game detected")])));
+        d.step(Source, false);
         d.monitors.push(("2".into(), "Two".into()));
         let (all, current) = d.choices(Monitor);
-        assert_eq!(all, [("", "Main monitor"), (ACTIVE, "Monitor I'm playing on"), (GAME, "Only my game"), ("1", "One"), ("2", "Two")].map(|(id, name)| (id.into(), name.into())));
+        assert_eq!(all, list(&[("", "Main monitor"), (ACTIVE, "Monitor I'm playing on"), ("1", "One"), ("2", "Two")]));
         assert_eq!(current, "");
         d.open = vec![("cs2".into(), "Counter-Strike 2".into()), ("mc".into(), "Minecraft 1.21".into())];
         d.choose(Monitor, "game:mc/Minecraft 1.20");
         assert_eq!(config::chosen(&d.config.monitor), Some(("mc", "Minecraft 1.20")));
-        assert_eq!(d.choices(Monitor).0[3..].iter().map(|c| c.1.as_str()).collect::<Vec<_>>(), ["Minecraft 1.20", "Counter-Strike 2", "One", "Two"]);
-        assert_eq!(d.label(Monitor), "Minecraft 1.20");
+        assert_eq!(d.choices(Monitor).0.iter().map(|c| c.1.as_str()).collect::<Vec<_>>(), ["Game detected", "Minecraft 1.20", "Counter-Strike 2"]);
+        d.choose(Source, "Window");
+        assert_eq!((d.label(Source), d.label(Monitor)), ("Window".into(), "Minecraft 1.20".into()), "the same choice again changes nothing");
+        d.choose(Source, "Display");
+        assert_eq!(d.label(Monitor), "Main monitor");
         d.choose(Monitor, "1");
         assert_eq!((d.label(Monitor), d.label(MicDevice)), ("One".into(), "Windows default".into()));
         assert_eq!(d.choices(MicDevice).0.len(), 1);

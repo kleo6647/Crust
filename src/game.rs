@@ -8,7 +8,9 @@ use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTO
 use windows::Win32::System::Diagnostics::ToolHelp::*;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{BOOL, PWSTR};
+use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::UI::Shell::{IShellItem2, SHCreateItemFromParsingName};
+use windows::core::{BOOL, GUID, HSTRING, PWSTR};
 
 /// Apps that can cover the whole screen without being a game, by file name.
 const NOT_GAMES: &[&str] = &[
@@ -21,6 +23,12 @@ const NOT_GAMES: &[&str] = &[
     "shellexperiencehost", "slack", "snippingtool", "spotify", "startmenuexperiencehost", "steam", "steamwebhelper",
     "stremio", "teams", "telegram", "textinputhost", "thorium", "vivaldi", "vlc", "waterfox", "whatsapp", "winword",
     "wmplayer", "zen", "zoom",
+];
+
+/// Parts of Windows. They have no window of their own to record, or hold those of several apps.
+const SYSTEM: &[&str] = &[
+    "applicationframehost", "explorer", "gamebar", "lockapp", "logonui", "nvidia overlay", "screenclippinghost", "searchhost",
+    "shellexperiencehost", "startmenuexperiencehost", "textinputhost",
 ];
 
 #[derive(Clone, Copy)]
@@ -54,7 +62,7 @@ pub fn recorded() -> Option<Game> {
     }
 }
 
-/// The open programs that may be games, as files and names. Looks at every window, so only for the settings.
+/// The open programs, as files and names, with those that may be games first. Looks at every window, so only for the settings.
 pub fn open() -> Vec<(String, String)> {
     unsafe extern "system" fn add(window: HWND, found: LPARAM) -> BOOL {
         unsafe {
@@ -70,7 +78,7 @@ pub fn open() -> Vec<(String, String)> {
                 && !tool
                 && game.process != GetCurrentProcessId()
                 && let (Some(name), Some(file)) = (game.name(), game.file())
-                && !NOT_GAMES.contains(&file.as_str())
+                && !SYSTEM.contains(&file.as_str())
                 && !found.iter().any(|f| f.0 == file)
             {
                 found.push((file, name));
@@ -78,8 +86,9 @@ pub fn open() -> Vec<(String, String)> {
             true.into()
         }
     }
-    let mut found = Vec::new();
+    let mut found: Vec<(String, String)> = Vec::new();
     let _ = unsafe { EnumWindows(Some(add), LPARAM(&mut found as *mut _ as isize)) };
+    found.sort_by_key(|f| NOT_GAMES.contains(&f.0.as_str()));
     found
 }
 
@@ -128,14 +137,30 @@ unsafe fn covers_screen(window: HWND) -> bool {
 
 /// Lowercase, without the folder and `.exe`.
 unsafe fn file_name(process: u32) -> Option<String> {
+    let path = unsafe { path_of(process) }?;
+    Some(std::path::Path::new(&path).file_stem()?.to_string_lossy().to_lowercase())
+}
+
+/// What an app calls itself, like "Google Chrome".
+unsafe fn app_name(path: &str) -> Option<String> {
+    const DESCRIPTION: PROPERTYKEY = PROPERTYKEY { fmtid: GUID::from_u128(0x0cef7d53_fa64_11d1_a203_0000f81fedee), pid: 3 };
+    unsafe {
+        let item: IShellItem2 = SHCreateItemFromParsingName(&HSTRING::from(path), None).ok()?;
+        let text = item.GetString(&DESCRIPTION).ok()?;
+        let name = text.to_string().ok();
+        CoTaskMemFree(Some(text.0 as _));
+        clean(&name?)
+    }
+}
+
+unsafe fn path_of(process: u32) -> Option<String> {
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process).ok()?;
         let (mut text, mut length) = ([0u16; 1024], 1024);
         let found = QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, PWSTR(text.as_mut_ptr()), &mut length);
         let _ = CloseHandle(handle);
         found.ok()?;
-        let path = String::from_utf16_lossy(&text[..length as usize]);
-        Some(std::path::Path::new(&path).file_stem()?.to_string_lossy().to_lowercase())
+        Some(String::from_utf16_lossy(&text[..length as usize]))
     }
 }
 
@@ -173,10 +198,14 @@ impl Game {
     }
 
     /// Whether it may draw with OpenGL, like Minecraft and Counter-Strike 1.6. Windows does not tell, but such a window
-    /// keeps its own device context. Some games with DirectX do too, those of Unreal Engine don't.
+    /// keeps its own device context. Some games with DirectX do too, those of Unreal Engine don't. Genshin Impact does, and
+    /// games made with Unity use DirectX unless they are told otherwise.
     pub fn may_be_opengl(&self) -> bool {
         unsafe {
+            let mut class = [0; 32];
+            let length = GetClassNameW(self.window, &mut class) as usize;
             GetClassLongW(self.window, GCL_STYLE) & CS_OWNDC.0 != 0
+                && String::from_utf16_lossy(&class[..length]) != "UnityWndClass"
                 && !file_name(self.process).is_some_and(|n| DIRECTX.contains(&n.as_str()))
         }
     }
@@ -187,6 +216,16 @@ impl Game {
 
     pub fn monitor(&self) -> HMONITOR {
         unsafe { MonitorFromWindow(self.window, MONITOR_DEFAULTTONEAREST) }
+    }
+
+    /// Whether its window can be recorded, also behind other ones. A minimized game draws nothing.
+    pub fn is_shown(&self) -> bool {
+        !self.is_hidden() && is_big(self.window)
+    }
+
+    /// Minimized, or closed while its program stays in the tray.
+    pub fn is_hidden(&self) -> bool {
+        unsafe { IsIconic(self.window).as_bool() || !IsWindowVisible(self.window).as_bool() }
     }
 
     pub fn is_running(&self) -> bool {
@@ -209,8 +248,16 @@ impl Game {
         unsafe { file_name(self.process) }
     }
 
-    /// Its window title, made safe for a file name.
+    /// Whether its title may be that of a document or a page: a game seldom has a title bar.
+    pub fn has_title_bar(&self) -> bool {
+        unsafe { GetWindowLongW(self.window, GWL_STYLE) as u32 & WS_CAPTION.0 == WS_CAPTION.0 }
+    }
+
+    /// Its window title, made safe for a file name. Of an app its own name, because the title is what the user looks at.
     pub fn name(&self) -> Option<String> {
+        if let Some(file) = self.file().filter(|f| NOT_GAMES.contains(&f.as_str())) {
+            return unsafe { path_of(self.process).and_then(|p| app_name(&p)) }.or_else(|| clean(&file));
+        }
         let mut text = [0u16; 256];
         let length = unsafe { GetWindowTextW(self.window, &mut text) };
         clean(&String::from_utf16_lossy(&text[..length.max(0) as usize]))
@@ -256,7 +303,17 @@ mod tests {
         choose("no such game");
         assert!(recorded().is_none());
         choose("");
-        assert!(open().iter().all(|(file, name)| !NOT_GAMES.contains(&file.as_str()) && !name.is_empty()));
+        let open = open();
+        assert!(open.iter().all(|(file, name)| !SYSTEM.contains(&file.as_str()) && !name.is_empty()));
+        assert!(open.is_sorted_by_key(|(file, _)| NOT_GAMES.contains(&file.as_str())), "games come first");
+    }
+
+    #[test]
+    fn apps_go_by_their_own_name() {
+        unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED).unwrap() };
+        let name = unsafe { app_name(r"C:\Windows\explorer.exe") };
+        assert!(name.is_some_and(|n| n != "explorer"), "the description");
+        assert_eq!(unsafe { app_name(r"C:\no such file.exe") }, None);
     }
 
     #[test]
@@ -270,7 +327,7 @@ mod tests {
         unsafe extern "system" fn plain(w: HWND, m: u32, a: WPARAM, l: LPARAM) -> LRESULT {
             unsafe { DefWindowProcW(w, m, a, l) }
         }
-        for (class, style, opengl) in [(windows::core::w!("CrustOpenGl"), CS_OWNDC | CS_HREDRAW, true), (windows::core::w!("CrustOther"), CS_DBLCLKS, false)] {
+        for (class, style, opengl) in [(windows::core::w!("CrustOpenGl"), CS_OWNDC | CS_HREDRAW, true), (windows::core::w!("CrustOther"), CS_DBLCLKS, false), (windows::core::w!("UnityWndClass"), CS_OWNDC, false)] {
             unsafe {
                 RegisterClassW(&WNDCLASSW { style, lpfnWndProc: Some(plain), lpszClassName: class, ..Default::default() });
                 let window = CreateWindowExW(Default::default(), class, None, WS_POPUP, 0, 0, 64, 64, None, None, None, None).unwrap();

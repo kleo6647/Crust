@@ -191,7 +191,7 @@ impl Trimmer {
     /// `size` is that of the box for the picture, in pixels.
     pub fn new(clip: PathBuf, window: HWND, size: [i32; 2]) -> Self {
         let view = Arc::new(Mutex::new(View::default()));
-        let start = || Command::new(crate::own_path()?).arg("look").arg(&clip).arg(size[0].to_string()).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn();
+        let start = || Command::new(crate::own_path()?).arg("look").arg(&clip).arg(size[0].to_string()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn();
         let mut process = None;
         let ask = match start() {
             Ok(mut looker) => {

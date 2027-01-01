@@ -77,7 +77,7 @@ impl Status {
         }
         self.last = new;
         let file = game.and_then(|g| g.file()).unwrap_or_default();
-        let chosen = game::is_chosen(&file);
+        let chosen = game::is_chosen(&file) && game.is_some_and(|g| !g.has_title_bar());
         let _ = self.sender.send(name.map(|n| (public_name(n, &file, chosen), file, recording, self.since)));
     }
 }
@@ -113,7 +113,7 @@ fn picture(file: &str, title: &str) -> Option<&'static str> {
 }
 
 /// Any app that covers the screen counts as a game, and its title can be the name of a private document. So only a game
-/// that Discord knows, or the one the user chose, is named.
+/// that Discord knows, or a chosen one without a title bar, is named.
 fn public_name(title: String, file: &str, chosen: bool) -> String {
     if chosen || picture(file, &title).is_some() { title } else { "A game".into() }
 }

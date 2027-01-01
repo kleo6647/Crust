@@ -25,7 +25,7 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Threading::*;
 use windows::Win32::System::WinRT::Direct3D11::*;
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
-use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, IsIconic, SM_CMONITORS};
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetSystemMetrics, IsIconic, SM_CMONITORS};
 use windows::Security::Authorization::AppCapabilityAccess::AppCapabilityAccessStatus;
 use windows::core::{Error, Interface, Result, factory};
 
@@ -74,30 +74,44 @@ fn screens_now(config: &Config, played: &mut Option<Game>) -> (HMONITOR, i32) {
     (screens::main(), count)
 }
 
+/// A fullscreen game with OpenGL gives no pictures of its window, and capturing that takes the mouse off the monitor. The
+/// monitor shows nothing else while the game is in front.
+fn fills_monitor(played: Option<Game>) -> bool {
+    game::current().is_some_and(|g| played.is_some_and(|p| p.window() == g.window()) && g.may_be_opengl())
+}
+
 fn session(shared: &Shared, config: &Config, stop: &AtomicBool, played: &mut Option<Game>) -> Result<()> {
     unsafe {
-        // Only the window of the game is wanted, so nothing is recorded before there is one.
-        while only_window(&config.monitor) && game::recorded().is_none() {
+        // Only the window of the game is wanted, so nothing is recorded before there is one. Some games change their size
+        // when the user goes to another window, which starts a new session, but they still draw.
+        while only_window(&config.monitor) && game::recorded().is_none() && !played.is_some_and(|g| g.is_shown()) {
             if stop.load(Ordering::Relaxed) {
                 return Ok(());
+            }
+            if played.is_some_and(|g| g.is_running()) {
+                shared.lock().unwrap().pause();
+            } else {
+                shared.lock().unwrap().resume(now());
             }
             std::thread::sleep(Duration::from_millis(250));
         }
         let screens_before = screens_now(config, played);
         let window = played.filter(|_| only_window(&config.monitor)).map(|g| g.window());
+        let whole = window.is_some() && fills_monitor(*played);
+        let only = window.filter(|_| !whole);
         let (monitor, screen) = if screens_before.1 == 0 && !config.monitor.is_empty() { (screens_before.0, screens::rate(screens_before.0)) } else { screens::find(&config.monitor) };
         let fps = config.fps;
         let rates = (fps, screen);
         // On the card of the monitor, or every picture has to travel from one card to the other. The first card is the one
         // that Windows picks by itself. A card that can't encode, such as a USB screen adapter, is no help.
         let other = screens::card(monitor).filter(|c| c.0 > 0);
-        let on_other = other.and_then(|c| Parts::open(Some(&c.1), monitor, window, config, rates).ok()).filter(|p| p.encoder.is_chip());
+        let on_other = other.and_then(|c| Parts::open(Some(&c.1), monitor, only, config, rates).ok()).filter(|p| p.encoder.is_chip());
         if on_other.is_some() {
             log_aside("Recording on the graphics card that the monitor is connected to.".into());
         }
         let parts = match on_other {
             Some(p) => p,
-            None => Parts::open(None, monitor, window, config, rates)?,
+            None => Parts::open(None, monitor, only, config, rates)?,
         };
         let Parts { device, context, mut source, mut converter, mut encoder, size: (width, height) } = parts;
         let (encoder_hevc, bitrate) = (encoder.hevc, encoder.bitrate);
@@ -106,6 +120,8 @@ fn session(shared: &Shared, config: &Config, stop: &AtomicBool, played: &mut Opt
         let start = now();
         let mut frame = 0i64;
         let mut have_format = false;
+        // How many frames the encoder was offered before it gave the first one back.
+        let mut unanswered = 0;
         // Stays set while the encoder is too busy to take it.
         let mut is_new = false;
         let (mut new, mut late, mut refused, mut spared) = (0, 0, 0, 0);
@@ -135,6 +151,14 @@ fn session(shared: &Shared, config: &Config, stop: &AtomicBool, played: &mut Opt
             let pts = start + frame * SECOND / fps as i64;
             timer.wait_until(pts)?;
 
+            // Nothing to see until it is back, so this time is left out.
+            if window.is_some() && played.is_some_and(|g| g.is_hidden()) {
+                return Ok(());
+            }
+            // Before the next picture, which would already show something else.
+            if whole && Some(GetForegroundWindow()) != window {
+                return Ok(());
+            }
             match source.next(&mut converter)? {
                 Next::New => {
                     new += 1;
@@ -178,6 +202,11 @@ fn session(shared: &Shared, config: &Config, stop: &AtomicBool, played: &mut Opt
                     (is_new, sent) = (false, frame);
                 }
                 refused += !taken as i64;
+                unanswered += !have_format as i64;
+                if unanswered > 10 * fps as i64 && encoder.is_chip() {
+                    log_aside("The video chip took frames for 10 seconds and gave none back. Trying another way.".into());
+                    return encoder.give_up();
+                }
                 help.lost += !taken as i64;
             }
             if help.is_needed(fps) && config.boost && encoder.is_chip() {
@@ -192,7 +221,7 @@ fn session(shared: &Shared, config: &Config, stop: &AtomicBool, played: &mut Opt
                 }
                 if let Some(w) = window {
                     // Ends with the game, or goes on with another one.
-                    if played.map(|g| g.window()) != Some(w) {
+                    if played.map(|g| g.window()) != Some(w) || (!whole && fills_monitor(*played)) {
                         return Ok(());
                     }
                     if matches!(source, Source::Newer(Newer { window: Some(_), .. })) {
@@ -201,8 +230,10 @@ fn session(shared: &Shared, config: &Config, stop: &AtomicBool, played: &mut Opt
                 }
                 let still = frame - moved > 3 * fps as i64;
                 let game = game::current();
+                // Not when the older way was chosen for the game: a still menu of Minecraft is no trouble, and the newer one
+                // takes the mouse off the monitor.
                 let (is_older, border) = (matches!(source, Source::Older(_)), matches!(&source, Source::Newer(n) if !n.no_border));
-                let rescued = rescue.next(frame / fps as i64, still && is_older, border, game.is_some());
+                let rescued = rescue.next(frame / fps as i64, still && is_older && !other_way.used, border, game.is_some());
                 if let Some(how) = rescued {
                     let trouble = if let Source::Older(o) = &source { o.trouble() } else { String::new() };
                     log_aside(match how {
@@ -412,6 +443,16 @@ impl Source {
                 _ => log_aside("The window of the game can't be captured without a border. Recording its monitor.".into()),
             }
         }
+        // From the first picture on, or the mouse goes away until `OtherWay` looks at the game.
+        if window.is_none() && game::current().is_some_and(|g| g.may_be_opengl()) {
+            match Duplicate::new(device, context, monitor, config.mouse) {
+                Ok(d) => {
+                    log_aside("Capturing the older way, because of a game.".into());
+                    return Ok(Source::Older(d));
+                }
+                Err(e) => log_aside(format!("Older screen capture: {} ({:#010x})", e.message(), e.code().0)),
+            }
+        }
         let newer = Newer::new(device, context, monitor, None, config, rates);
         // The newer way costs a little less and knows every screen, so the older one is only for a border that can't
         // be hidden, or when Windows refuses.
@@ -489,6 +530,8 @@ struct Newer {
     pool: Direct3D11CaptureFramePool,
     capture: GraphicsCaptureSession,
     size: SizeInt32,
+    /// How much of it the picture fills, see `nearly_fills`.
+    filled: SizeInt32,
     /// Set when only this is captured.
     window: Option<HWND>,
     no_border: bool,
@@ -515,6 +558,12 @@ fn may_hide_border() -> bool {
     };
     // Windows that can't be asked may still hide it.
     ask().map_or(true, |s| s == AppCapabilityAccessStatus::Allowed)
+}
+
+/// Some games make their window a pixel smaller while the user is in another one. That still fits the buffers, and a new
+/// start would stop the video for a quarter of a second each time.
+fn nearly_fills(now: SizeInt32, buffer: SizeInt32) -> bool {
+    (0..=2).contains(&(buffer.Width - now.Width)) && (0..=2).contains(&(buffer.Height - now.Height))
 }
 
 impl Newer {
@@ -563,7 +612,7 @@ impl Newer {
                 Err(e) if !config.mouse => return Err(e),
                 _ => None,
             };
-            Ok(Newer { pool, capture, size, window, no_border, picture: None, pointer })
+            Ok(Newer { pool, capture, size, filled: size, window, no_border, picture: None, pointer })
         }
     }
 
@@ -571,7 +620,8 @@ impl Newer {
         let mut next = Next::Same;
         for _ in 0..3 {
             let Ok(f) = self.pool.TryGetNextFrame() else { break };
-            if f.ContentSize()? != self.size {
+            let size = f.ContentSize()?;
+            if size != self.size && !(self.window.is_some() && nearly_fills(size, self.size)) {
                 // The user is in another window for a moment.
                 if self.window.is_some_and(|w| unsafe { IsIconic(w) }.as_bool()) {
                     f.Close()?;
@@ -582,6 +632,10 @@ impl Newer {
             let access: IDirect3DDxgiInterfaceAccess = f.Surface()?.cast()?;
             let texture = unsafe { access.GetInterface::<ID3D11Texture2D>()? };
             converter.set_input(&texture)?;
+            if size != self.filled {
+                converter.use_part(size);
+                self.filled = size;
+            }
             if let Some((old, _)) = self.picture.replace((f, texture)) {
                 old.Close()?;
             }
@@ -726,6 +780,12 @@ impl Converter {
         self.inputs.extend(view.clone().map(|v| (texture.clone(), v)));
         self.input = view;
         Ok(())
+    }
+
+    /// Leaves out what is next to a picture that doesn't fill its texture.
+    fn use_part(&self, size: SizeInt32) {
+        let part = RECT { right: size.Width, bottom: size.Height, ..Default::default() };
+        unsafe { self.context.VideoProcessorSetStreamSourceRect(&self.processor, 0, true, Some(&part)) };
     }
 
     fn output(&self, texture: &ID3D11Texture2D, slice: u32) -> Result<ID3D11VideoProcessorOutputView> {
@@ -988,6 +1048,14 @@ mod tests {
         assert_eq!(way.next(true, game), Some(true));
         assert_eq!(way.next(true, game), None, "stays during the game");
         assert_eq!(way.next(false, None), Some(false));
+    }
+
+    #[test]
+    fn a_window_that_lost_a_pixel_goes_on() {
+        let fits = |w, h| nearly_fills(SizeInt32 { Width: w, Height: h }, SizeInt32 { Width: 1568, Height: 1080 });
+        assert!(fits(1568, 1080) && fits(1568, 1079) && fits(1566, 1078));
+        // A bigger one would be cut off.
+        assert!(!fits(1568, 1081) && !fits(1569, 1079) && !fits(1568, 1077) && !fits(160, 28));
     }
 
     #[test]

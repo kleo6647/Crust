@@ -13,7 +13,8 @@
 <br>
 <table align="center">
   <tr><th>Version</th><th>Date</th><th>Download</th></tr>
-  <tr><td>1.0.8 (newest)</td><td>Jan 1, 2027</td><td><a href="https://github.com/kleo6647/Crust/releases/download/v1.0.8/Crust.exe">Crust.exe</a></td></tr>
+  <tr><td>1.0.9 (newest)</td><td>Jan 2, 2027</td><td><a href="https://github.com/kleo6647/Crust/releases/download/v1.0.9/Crust.exe">Crust.exe</a></td></tr>
+  <tr><td>1.0.8</td><td>Jan 1, 2027</td><td><a href="https://github.com/kleo6647/Crust/releases/download/v1.0.8/Crust.exe">Crust.exe</a></td></tr>
   <tr><td>1.0.7</td><td>Jan 1, 2027</td><td><a href="https://github.com/kleo6647/Crust/releases/download/v1.0.7/Crust.exe">Crust.exe</a></td></tr>
   <tr><td>1.0.6</td><td>Jan 1, 2027</td><td><a href="https://github.com/kleo6647/Crust/releases/download/v1.0.6/Crust.exe">Crust.exe</a></td></tr>
   <tr><td>1.0.5</td><td>Jan 1, 2027</td><td><a href="https://github.com/kleo6647/Crust/releases/download/v1.0.5/Crust.exe">Crust.exe</a></td></tr>
@@ -31,8 +32,9 @@ One small file, no account, no ads, no watermark, and it only goes online to loo
 
 **Lighter on RAM and CPU than NVIDIA's instant replay, Medal and Outplayed**, going by [these numbers](#compared-with-other-recorders).
 
-- **About 106x less RAM than NVIDIA's instant replay when both are turned off** (1.44 MB against 152 MB, measured on our PC on different days)
-- **About 7x lighter on average** than NVIDIA, Medal and Outplayed, RAM and CPU together (a rough number, about 1.8x against NVIDIA alone)
+- **About 2x lighter than NVIDIA's instant replay**, RAM and CPU together, with a full 60 second replay in both
+- **About 100x less RAM than NVIDIA's instant replay when both are turned off** (1.5 MB against 153 MB, measured on our PC at the same time)
+- **About 6x lighter on average** than NVIDIA, Medal and Outplayed, RAM and CPU together (a rough number)
 
 Crust started out as **ClipRust**: *Clip* for the clips, *Rust* for the language it is written in. We shortened it to **Crust**.
 
@@ -77,7 +79,7 @@ To remove Crust, turn off *Start with Windows* in the settings, quit it and dele
 - **Recording** for as long as you like
 - **Screenshots** with one key, and a page in the app to see, copy and delete them
 - **Up to 4K, and up to 240 FPS**, if your graphics card can keep up, or a size you type yourself
-- **Pick what to record**: the whole screen, only your game, or always the same game. On Windows 10, only your game most likely still records the whole screen
+- **Pick what to record**: *Display* for a whole monitor, or *Window* for only your game: *Game detected* for any game you play, or always the same one. Other open apps are on the list too. With *Window*, clips leave out the time while it is minimized. On Windows 10, *Window* most likely still records the whole screen
 - **More than one monitor?** Pick one, or let Crust record the one you are playing on
 - **Game sound** from the output you pick, the microphone you pick, both, or only the microphone
 - **Game only**: leaves voice chat apps and music out of the clip while a game is running. **Game + Discord** keeps your friends in it, with their own volume
@@ -116,34 +118,34 @@ Measured in VALORANT on one PC (Ryzen 7 5800X, RTX 2060 Super, 1440p 60 FPS vide
 
 | | |
 |---|---|
-| RAM in use | 259 MB, nearly all of it the replay itself |
-| CPU | 0.14% |
-| FPS lost | 2.6% facing a wall, 8.8% in a busier view |
+| RAM in use | 212 MB, nearly all of it the replay itself |
+| CPU | 0.20% |
+| FPS lost | 2.6% facing a wall (older version), 9.3% in a busier view |
 
-The CPU and FPS numbers are from an older version. Your PC and game will give different ones.
+Measured standing still in The Range at 28 Mbps. An older version used 259 MB. A longer or sharper replay takes more RAM: 5 minutes at 20 Mbps is up to 750 MB. Your PC and game will give different numbers.
 
 ### Compared with other recorders
 
 | | RAM in use | CPU | Measured by |
 |---|---|---|---|
-| **Crust** | **177 MB** | **0.14%** | us, in VALORANT |
-| NVIDIA instant replay | 231 MB | 0.34% | us, same PC and game |
+| **Crust** | **212 MB** | **0.20%** | us, in VALORANT |
+| NVIDIA instant replay | 383 MB | 0.44% | us, same PC and game |
 | Medal | 1,269 MB | 1.78% | [Ascent](https://www.ascent.gg/blog/ascent-vs-medal-vs-outplayed-cpu-ram-deadlock), in Deadlock |
 | Outplayed | 2,004 MB | 4.49% | [Ascent](https://www.ascent.gg/blog/ascent-vs-medal-vs-outplayed-cpu-ram-deadlock), in Deadlock |
 
-- Crust and NVIDIA both held about 40 seconds of video here, with a slightly older version of Crust. A full 60 seconds in Crust is the 259 MB above.
+- Crust and NVIDIA both held a full 60 seconds of video with the same settings (1440p, 60 FPS, 28 Mbps, no microphone). Each number is the average of two rounds. The NVIDIA numbers include its background programs, which keep running when its replay is off.
 - The Medal and Outplayed numbers are only a rough guide. Ascent makes a clip app too, used another PC and game, and had both apps record full matches. Medal itself says it uses [100 to 400 MB](https://medal.tv/learn/low-cpu-game-recording).
-- The 7x is the average (geometric mean) of how many times less RAM and CPU Crust used than each app in this table: 1.8x for NVIDIA, 9.5x for Medal and 19x for Outplayed. It leans on Ascent's numbers and leaves out FPS.
+- The 6x is the average (geometric mean) of how many times less RAM and CPU Crust used than each app in this table: 2x for NVIDIA, 7.3x for Medal and 14x for Outplayed. It leans on Ascent's numbers and leaves out FPS.
 - We have not tested OBS or the Xbox Game Bar.
-- This is about RAM and CPU. On FPS, Crust lost less than NVIDIA facing a wall (2.6% against 3.7%) and more in a busier view (8.8% against 3.2%).
+- This is about RAM and CPU. On FPS, Crust lost less than NVIDIA facing a wall (2.6% against 3.7%) and more in a busier view (9.3% against 4.4%).
 
 ## Good to know
 
 - Needs 64-bit Windows 10 (version 2004 or newer) or 11. So far it has only been tested on Windows 11.
-- It uses the video encoder of your graphics card, so NVIDIA, AMD and Intel should all work. Only NVIDIA has been tested. There Crust asks the driver directly, which takes less work, and on other cards it goes through Windows.
-- In some fullscreen games, such as older ones with OpenGL, the mouse can be missing for about 2 seconds after the game starts.
+- It uses the video encoder of your graphics card, so NVIDIA, AMD and Intel should all work. Only NVIDIA has been tested. There Crust asks the driver directly, which takes less work, and on other cards it goes through Windows. If the encoder gives nothing back for 10 seconds, Crust tries another way, and records with the CPU as the last one, which can cost FPS.
+- In some fullscreen games, such as older ones with OpenGL, the mouse can be missing for about a second when the game starts while Crust is already recording.
 - The sharpest Discord copy (1080p 60 FPS) needs an NVIDIA card with B-frames for HEVC. Others get 1080p 30 FPS or 720p.
-- The Discord status is on at first, so your friends see which game you play. A game that Crust doesn't know shows as *A game*, unless you chose it under *What to record*, because the title of an unknown app could be private. Turn it off in *Settings*, under *Discord*. Crust only tells the Discord app on your PC, and Discord loads the picture of the game.
+- The Discord status is on at first, so your friends see which game you play. A game that Crust doesn't know shows as *A game*, unless you chose it under *Capture*, because the title of an unknown app could be private. Turn it off in *Settings*, under *Discord*. Crust only tells the Discord app on your PC, and Discord loads the picture of the game.
 - Clips longer than about 6 minutes do not fit into a Discord copy.
 - Discord copies are deleted after a day. The clips themselves stay until you delete them.
 

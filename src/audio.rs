@@ -150,7 +150,7 @@ pub fn run(shared: &Shared, config: &Config, stop: &AtomicBool, report: impl Fn(
     }
 }
 
-fn end(p: &Packet) -> i64 {
+pub fn end(p: &Packet) -> i64 {
     p.pts + p.data.len() as i64 / BLOCK * SECOND / RATE
 }
 

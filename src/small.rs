@@ -328,6 +328,21 @@ fn shrink(clip: &Path, copy: &Path, room: u64, how: How) -> std::result::Result<
     })
 }
 
+/// The frame rate at the start of a clip. Windows only tells the average, which is far too low when the recording paused.
+fn first_fps(clip: &Path) -> Result<u32> {
+    unsafe {
+        let reader = MFCreateSourceReaderFromURL(&HSTRING::from(clip), None)?;
+        let mut shortest = SECOND;
+        for _ in 0..10 {
+            let (mut flags, mut sample) = (0, None);
+            reader.ReadSample(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, 0, None, Some(&mut flags), None, Some(&mut sample))?;
+            let Some(sample) = sample else { break };
+            shortest = shortest.min(sample.GetSampleDuration()?.max(1));
+        }
+        Ok((SECOND as f64 / shortest as f64).round() as u32)
+    }
+}
+
 /// None when the clip is too long.
 #[allow(non_upper_case_globals)] // Windows' own names
 unsafe fn shrink_file(clip: &Path, copy: &Path, room: u64, how: How) -> Result<Option<()>> {
@@ -335,7 +350,7 @@ unsafe fn shrink_file(clip: &Path, copy: &Path, room: u64, how: How) -> Result<O
     unsafe {
         let attributes = || -> Result<IMFAttributes> {
             let mut a = None;
-            MFCreateAttributes(&mut a, 3)?;
+            MFCreateAttributes(&mut a, 4)?;
             Ok(a.unwrap())
         };
         let (reading, writing) = (attributes()?, attributes()?);
@@ -372,7 +387,8 @@ unsafe fn shrink_file(clip: &Path, copy: &Path, room: u64, how: How) -> Result<O
         let (video, native) = video.ok_or(windows::core::Error::from(MF_E_INVALIDMEDIATYPE))?;
         let size = native.GetUINT64(&MF_MT_FRAME_SIZE)?;
         let rate = native.GetUINT64(&MF_MT_FRAME_RATE)?;
-        let source_fps = ((rate >> 32) as f64 / (rate as u32).max(1) as f64).round() as u32;
+        let average = ((rate >> 32) as f64 / (rate as u32).max(1) as f64).round() as u32;
+        let source_fps = first_fps(clip).unwrap_or(0).max(average);
         let whole = [(size >> 32) as u32, size as u32];
         let Some(plan) = plan(room, duration, whole.into(), source_fps, how) else { return Ok(None) };
         let mut nvidia = match &device {
@@ -388,8 +404,16 @@ unsafe fn shrink_file(clip: &Path, copy: &Path, room: u64, how: How) -> Result<O
         nv12.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
         nv12.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
         nv12.SetUINT64(&MF_MT_FRAME_SIZE, mp4::pack(width, height))?;
+        if nvidia.is_none() {
+            // Or the reader changes the video to the average rate.
+            nv12.SetUINT64(&MF_MT_FRAME_RATE, mp4::pack(source_fps, 1))?;
+        }
         reader.SetCurrentMediaType(video, None, &nv12)?;
 
+        if nvidia.is_some() {
+            // Or sound that runs ahead waits for the video. Where the recording paused, no video comes, and it waited forever.
+            writing.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1)?;
+        }
         let writer = MFCreateSinkWriterFromURL(&HSTRING::from(copy), None, &writing)?;
         let small = MFCreateMediaType()?;
         set_video_attributes(&small, plan.width, plan.height, plan.fps)?;
