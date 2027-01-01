@@ -1,6 +1,6 @@
 //! Shows the game and that Crust records it on the user's Discord profile. Only Discord on this PC is told, through its own pipe.
 
-use crate::game::Game;
+use crate::game::{self, Game};
 use std::io::{Error, ErrorKind, Read, Result, Write};
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -77,7 +77,8 @@ impl Status {
         }
         self.last = new;
         let file = game.and_then(|g| g.file()).unwrap_or_default();
-        let _ = self.sender.send(name.map(|n| (n, file, recording, self.since)));
+        let chosen = game::is_chosen(&file);
+        let _ = self.sender.send(name.map(|n| (public_name(n, &file, chosen), file, recording, self.since)));
     }
 }
 
@@ -109,6 +110,12 @@ fn picture(file: &str, title: &str) -> Option<&'static str> {
     // Every game made with Java has the same file.
     let file = if file == "javaw" && title.starts_with("Minecraft") { "minecraft" } else { file };
     PICTURES.lines().find_map(|l| l.split_once('|').filter(|(f, _)| *f == file)).map(|(_, at)| at)
+}
+
+/// Any app that covers the screen counts as a game, and its title can be the name of a private document. So only a game
+/// that Discord knows, or the one the user chose, is named.
+fn public_name(title: String, file: &str, chosen: bool) -> String {
+    if chosen || picture(file, &title).is_some() { title } else { "A game".into() }
 }
 
 fn activity(shown: &Shown) -> String {
@@ -177,6 +184,17 @@ mod tests {
             let (id, hash) = at.split_once('/').unwrap();
             assert!(id.parse::<u64>().is_ok() && hash.len() >= 32 && hash.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'), "{line}");
         }
+    }
+
+    #[test]
+    fn titles_of_unknown_apps_stay_private() {
+        let name = |title: &str, file, chosen| public_name(title.into(), file, chosen);
+        assert_eq!(name("VALORANT", "valorant-win64-shipping", false), "VALORANT");
+        assert_eq!(name("Minecraft 1.21", "javaw", false), "Minecraft 1.21");
+        assert_eq!(name("Payslip.pdf", "sumatrapdf", false), "A game");
+        assert_eq!(name("Payslip", "javaw", false), "A game");
+        assert_eq!(name("Payslip", "", false), "A game");
+        assert_eq!(name("My game", "mygame", true), "My game");
     }
 
     #[test]
