@@ -2,7 +2,7 @@
 
 use crate::audio::MUTED;
 use crate::buffer::SECOND;
-use crate::config::{self, ACTIVE, Apart, Config, GAME, Hotkey};
+use crate::config::{self, ACTIVE, Apart, Config, GAME, Hotkey, REGION, RegionTarget};
 use crate::others::{self, Others};
 use crate::screens;
 use crate::status;
@@ -82,7 +82,7 @@ const PAGES: [(&str, &[Group]); 7] = [
     ("Clips", &[]),
     ("Screenshots", &[]),
     ("Audio", &[("PC", &[84, 124, 164, 226, 288]), ("Microphone", &[322, 362, 424, 464, 504]), ("Crust", &[538, 600])]),
-    ("Hotkeys", &[("Clips", &[84, 124, 164, 204, 244]), ("On and off", &[278, 318, 358])]),
+    ("Hotkeys", &[("Clips", &[84, 124, 164, 204, 244]), ("On and off", &[278, 318, 358, 398])]),
     ("Settings", &[("Start", &[84, 124, 164]), ("Files", &[198, 238, 278]), ("Discord", &[312, 352, 392]), ("Performance", &[426, 466, 506]), ("Update", &[540, 580])]),
     ("Help", &[("Found a problem?", &[84, 124, 164]), ("Support", &[198, 238, 278])]),
 ];
@@ -118,7 +118,7 @@ const BITRATES: std::ops::RangeInclusive<u32> = 1..=150;
 const QUALITIES: [(u32, &str); 5] =
     [(5, "Very low"), (10, "Low"), (20, "Medium"), (28, "High"), (50, "Very high")];
 const STORAGES: [&str; 2] = ["RAM", "Drive"];
-const SOURCES: [&str; 2] = ["Display", "Window"];
+const SOURCES: [&str; 3] = ["Display", "Window", "Region"];
 /// The first one is H.264, the second HEVC.
 const DISCORD_FORMATS: [&str; 2] = ["H.264 (plays everywhere)", "HEVC (sharper)"];
 const PC_SOUNDS: [&str; 4] = ["Everything", "Game + Discord", "Game only", "Off"];
@@ -167,6 +167,7 @@ enum Item {
     DiscordKey,
     MicKey,
     ShotKey,
+    RegionKey,
     Startup,
     Auto,
     Browse,
@@ -218,7 +219,7 @@ enum Item {
 use Item::*;
 
 /// Every control, its page and its clickable area (left, top, right, bottom), in Tab order.
-const ITEMS: [(Item, usize, [i32; 4]); 53] = [
+const ITEMS: [(Item, usize, [i32; 4]); 54] = [
     (Page(RECORDING), ALL, [10, 64, 158, 100]),
     (Page(CLIPS), ALL, [10, 102, 158, 138]),
     (Page(SCREENSHOTS), ALL, [10, 140, 158, 176]),
@@ -252,6 +253,7 @@ const ITEMS: [(Item, usize, [i32; 4]); 53] = [
     (DiscordKey, HOTKEYS, [446, 210, 586, 238]),
     (OnOffKey, HOTKEYS, [446, 284, 586, 312]),
     (MicKey, HOTKEYS, [446, 324, 586, 352]),
+    (RegionKey, HOTKEYS, [446, 364, 586, 392]),
     (Startup, APP, [550, 90, 586, 118]),
     (Auto, APP, [550, 130, 586, 158]),
     (Browse, APP, [316, 204, 586, 232]),
@@ -280,7 +282,8 @@ fn about(item: Item) -> Option<&'static str> {
         Length => "How much of your game is saved when you press the save key. Longer takes more room.",
         Bitrate => "Higher looks sharper, but makes bigger files and takes more room.",
         Quality => "Quick choices for the bit rate above. Constant gives every picture the same quality, so calm scenes take less room. It needs an NVIDIA card.",
-        Source => "Display records all of a monitor. Window records only your game, so your desktop, chats and pop-ups stay out of your clips. To always record the same game, open it first, then pick it.",
+        Source => "Display records all of a monitor. Window records only your game, so your desktop, chats and pop-ups stay out of your clips. Region records a picked window client area or screen box for old fixed-resolution games.",
+        RegionKey => "Picks a new screen area or game window while Capture is set to Region.",
         Resolution => "The size of the video. In-game keeps the size your game runs at. Custom lets you type one.",
         Rate => "How smooth the video is, in pictures a second. 60 is good for most games. Higher is heavier for your PC.",
         Stretch => "Stretches the picture over the whole video, so there are no black bars.",
@@ -475,6 +478,7 @@ impl Draft {
             DiscordFormat => return named(DISCORD_FORMATS.map(String::from).into()),
             PcSound => return named(PC_SOUNDS.map(String::from).into()),
             Rate => return (RATES.map(|n| (n.to_string(), format!("{n} FPS"))).into(), c.fps.to_string()),
+            Monitor if config::is_region(&c.monitor) => return (vec![(REGION.into(), region_summary(&c.region))], REGION.into()),
             Monitor if config::only_window(&c.monitor) => {
                 // The chosen one stays on the list while it is closed. The title of a game can change, its file doesn't.
                 let chosen = config::chosen(&c.monitor);
@@ -518,8 +522,12 @@ impl Draft {
             Storage => self.config.drive = id == STORAGES[1],
             DiscordFormat => self.config.discord_hevc = id == DISCORD_FORMATS[1],
             PcSound => set_pc_sound(&mut self.config, PC_SOUNDS.iter().position(|s| *s == id).unwrap_or(0)),
-            Source if config::only_window(&self.config.monitor) != (id == SOURCES[1]) => self.config.monitor = if id == SOURCES[1] { GAME } else { "" }.into(),
-            Source => {}
+            Source => match id {
+                "Region" => self.config.monitor = REGION.into(),
+                "Window" if !config::only_window(&self.config.monitor) => self.config.monitor = GAME.into(),
+                "Display" if config::only_window(&self.config.monitor) || config::is_region(&self.config.monitor) => self.config.monitor.clear(),
+                _ => {}
+            },
             Monitor => self.config.monitor = id.into(),
             PcDevice => self.config.output_device = id.into(),
             _ => self.config.mic_device = id.into(),
@@ -529,7 +537,9 @@ impl Draft {
     /// Moves a value one step, for the arrow keys.
     fn step(&mut self, item: Item, up: bool) {
         if item == Source {
-            return self.choose(item, SOURCES[up as usize]);
+            let now = source_index(&self.config.monitor);
+            let next = if up { (now + 1).min(SOURCES.len() - 1) } else { now.saturating_sub(1) };
+            return self.choose(item, SOURCES[next]);
         }
         if item == Monitor {
             let (all, now) = self.choices(item);
@@ -543,10 +553,18 @@ impl Draft {
             Length => {
                 c.replay_seconds = nudge(c.replay_seconds, 5).clamp(*config::SECONDS.start(), *config::SECONDS.end())
             }
-            Bitrate => c.bitrate_mbps = nudge(c.bitrate_mbps, 1).clamp(*BITRATES.start(), *BITRATES.end()),
-            Quality => (c.bitrate_mbps, c.quality) = (next(&QUALITIES.map(|q| q.0), c.bitrate_mbps, up), 0),
-            Rate => c.fps = next(&RATES, c.fps, up),
-            Resolution => c.video_size = next(&sizes(screens::size(&c.monitor)), c.video_size, up),
+            Bitrate if !(config::is_region(&c.monitor) && c.region_auto) => {
+                c.bitrate_mbps = nudge(c.bitrate_mbps, 1).clamp(*BITRATES.start(), *BITRATES.end())
+            }
+            Quality if !(config::is_region(&c.monitor) && c.region_auto) => {
+                (c.bitrate_mbps, c.quality) = (next(&QUALITIES.map(|q| q.0), c.bitrate_mbps, up), 0)
+            }
+            Rate if !(config::is_region(&c.monitor) && c.region_auto) => c.fps = next(&RATES, c.fps, up),
+            Resolution if !(config::is_region(&c.monitor) && c.region_auto) => {
+                c.video_size = next(&sizes(screens::size(&c.monitor)), c.video_size, up)
+            }
+            // In Region mode this row toggles non-destructive Auto-balanced.
+            Stretch if config::is_region(&c.monitor) => c.region_auto = !c.region_auto,
             // The game's own size has nothing to stretch.
             Stretch if c.video_size.is_some() => c.stretch = !c.stretch,
             Hevc => c.hevc = !c.hevc,
@@ -589,7 +607,7 @@ impl Draft {
         let value = |r: std::ops::RangeInclusive<u32>| (*r.start() as f32 + part * (r.end() - r.start()) as f32).round() as u32;
         match item {
             Length => self.config.replay_seconds = value(config::SECONDS).next_multiple_of(5).min(*config::SECONDS.end()),
-            Bitrate => self.config.bitrate_mbps = value(BITRATES),
+            Bitrate if !(config::is_region(&self.config.monitor) && self.config.region_auto) => self.config.bitrate_mbps = value(BITRATES),
             MicVolume if self.config.mic => self.config.mic_volume = value(config::MIC_VOLUMES) / 5 * 5,
             PcVolume if self.config.pc_sound => self.config.pc_volume = value(config::PC_VOLUMES) / 5 * 5,
             DiscordVolume if self.config.discord_heard() => self.config.discord_volume = value(config::PC_VOLUMES) / 5 * 5,
@@ -623,6 +641,7 @@ impl Draft {
             Monitor if c.monitor.is_empty() => self.main_name().into(),
             Monitor if c.monitor == ACTIVE => PLAYING_ON.into(),
             Monitor if c.monitor == GAME => ANY_GAME.into(),
+            Monitor if config::is_region(&c.monitor) => region_summary(&c.region),
             Monitor => config::chosen(&c.monitor).map_or_else(|| device_name(&self.monitors, &c.monitor), |(_, name)| name.into()),
             MicFile => SEPARATE[c.apart as usize].1.into(),
             DiscordVolume => format!("{}%", c.discord_volume),
@@ -636,7 +655,7 @@ impl Draft {
             }
             Rate => format!("{} FPS", c.fps),
             PcSound => PC_SOUNDS[pc_sound(c)].into(),
-            Source => SOURCES[config::only_window(&c.monitor) as usize].into(),
+            Source => SOURCES[source_index(&c.monitor)].into(),
             Storage => STORAGES[c.drive as usize].into(),
             DiscordFormat => DISCORD_FORMATS[c.discord_hevc as usize].into(),
             Resolution => size_name(c.video_size),
@@ -646,6 +665,7 @@ impl Draft {
             DiscordKey => c.discord_key.text.clone(),
             MicKey => c.mic_key.text.clone(),
             ShotKey => c.shot_key.text.clone(),
+            RegionKey => c.region_key.text.clone(),
             _ => String::new(),
         }
     }
@@ -660,6 +680,18 @@ fn next_device(list: &[(String, String)], current: &str, up: bool) -> String {
 
 fn device_name(list: &[(String, String)], id: &str) -> String {
     list.iter().find(|d| d.0 == id).map_or("Not plugged in", |d| &d.1).into()
+}
+
+fn source_index(monitor: &str) -> usize {
+    if config::is_region(monitor) { 2 } else if config::only_window(monitor) { 1 } else { 0 }
+}
+
+fn region_summary(region: &Option<RegionTarget>) -> String {
+    match region {
+        None => "Pick region...".into(),
+        Some(RegionTarget::Window { name, .. }) => name.clone(),
+        Some(RegionTarget::Screen { x, y, width, height, .. }) => format!("{width}x{height} at {x},{y}"),
+    }
 }
 
 const PLAYING_ON: &str = "Monitor I'm playing on";
@@ -1170,6 +1202,7 @@ impl Painter<'_> {
     fn slider(&self, item: Item, name: &str, draft: &Draft, note: Option<(&str, u32)>) {
         let [l, t, r, b] = self.at.area(item);
         let usable = match item {
+            Bitrate => !(config::is_region(&draft.config.monitor) && draft.config.region_auto),
             MicVolume => draft.config.mic,
             PcVolume => draft.config.pc_sound,
             DiscordVolume => draft.config.discord_heard(),
@@ -1231,7 +1264,7 @@ impl Painter<'_> {
     fn link(&self, item: Item, name: &str, value: &str) {
         self.name(item, name, TEXT);
         let listening = self.form.listening.get() == Some(item);
-        let is_key = matches!(item, SaveKey | RecordKey | OnOffKey | DiscordKey | MicKey | ShotKey);
+        let is_key = matches!(item, SaveKey | RecordKey | OnOffKey | DiscordKey | MicKey | ShotKey | RegionKey);
         let (value, rgb) = match () {
             _ if listening => ("Press the new keys", DIM),
             // People thought that the keys were fixed.
@@ -1738,15 +1771,21 @@ impl Painter<'_> {
                 if self.form.hdr.get() {
                     self.text("HDR is on, so colors may look wrong", [LEFT + 100, 212, right - 2, 232], SMALL, ERROR, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
                 }
-                self.slider(Bitrate, if draft.config.quality > 0 { "Highest bit rate" } else { "Bit rate" }, &draft, None);
-                self.dropdown(Quality, "Quality", true, &draft);
+                let is_region = config::is_region(&draft.config.monitor);
+                let auto = is_region && draft.config.region_auto;
+                self.slider(Bitrate, if auto { "Bit rate (auto)" } else if draft.config.quality > 0 { "Highest bit rate" } else { "Bit rate" }, &draft, None);
+                self.dropdown(Quality, "Quality", !auto, &draft);
                 self.dropdown(Source, "Capture", true, &draft);
-                self.dropdown_value(Monitor, &draft.label(Monitor), draft.choices(Monitor).0.len() > 1 || config::only_window(&draft.config.monitor));
-                self.dropdown(Resolution, "Resolution", true, &draft);
-                self.dropdown(Rate, "Frame rate", true, &draft);
-                // The game's own size has nothing to stretch.
-                let usable = draft.config.video_size.is_some();
-                self.switch(Stretch, "Stretch to fill", usable, usable && draft.config.stretch);
+                self.dropdown_value(Monitor, &draft.label(Monitor), is_region || draft.choices(Monitor).0.len() > 1 || config::only_window(&draft.config.monitor));
+                self.dropdown(Resolution, "Resolution", !auto, &draft);
+                self.dropdown(Rate, "Frame rate", !auto, &draft);
+                if is_region {
+                    self.switch(Stretch, "Auto-balanced", true, draft.config.region_auto);
+                } else {
+                    // The game's own size has nothing to stretch.
+                    let usable = draft.config.video_size.is_some();
+                    self.switch(Stretch, "Stretch to fill", usable, usable && draft.config.stretch);
+                }
                 self.switch(Hevc, "Smaller video (HEVC)", true, draft.config.hevc);
                 self.switch(Mouse, "Show the mouse", true, draft.config.mouse);
             }
@@ -1768,6 +1807,7 @@ impl Painter<'_> {
                 self.link(SaveKey, "Save replay", &draft.label(SaveKey));
                 self.link(ShotKey, "Take a screenshot", &draft.label(ShotKey));
                 self.link(MicKey, "Turn microphone on or off", &draft.label(MicKey));
+                self.link(RegionKey, "Pick capture region", &draft.label(RegionKey));
                 self.link(DiscordKey, "Copy last clip for Discord", &draft.label(DiscordKey));
                 self.link(OnOffKey, "Turn Crust on or off", &draft.label(OnOffKey));
             }
@@ -1808,7 +1848,13 @@ impl Painter<'_> {
     /// A small box with what a setting does, under its name, or above it when there is no room.
     fn explain(&self, item: Item) {
         const PAD: i32 = 10;
-        let Some(text) = about(item) else { return };
+        let Some(text) = (if item == Stretch && config::is_region(&self.form.draft.borrow().config.monitor) {
+            Some("Tunes resolution, frame rate and bit rate to fit the region and your graphics card without changing your main settings.")
+        } else {
+            about(item)
+        }) else {
+            return;
+        };
         let running = match &*self.form.others.borrow() {
             Others::Apps(apps) => apps.join(", "),
             Others::Xbox => "Xbox recording".into(),
@@ -1974,8 +2020,31 @@ impl Form {
         self.hdr.set(screens::is_hdr(&self.draft.borrow().config.monitor));
     }
 
+    fn pick_region(&self) -> bool {
+        let snapshot = self.draft.borrow().config.clone();
+        let _ = unsafe { ShowWindow(self.window, SW_HIDE) };
+        let picked = crate::region::pick(&snapshot);
+        let _ = unsafe { ShowWindow(self.window, SW_SHOW) };
+        let _ = unsafe { SetForegroundWindow(self.window) };
+        if let Some(p) = picked {
+            let mut draft = self.draft.borrow_mut();
+            draft.config.monitor = REGION.into();
+            draft.config.region = Some(p.target);
+            draft.config.region_auto = p.auto_balance;
+            drop(draft);
+            self.look_for_hdr();
+            true
+        } else {
+            false
+        }
+    }
+
     /// Lets the user pick from a list under it.
     fn choose(&self, item: Item) {
+        if item == Monitor && config::is_region(&self.draft.borrow().config.monitor) {
+            self.pick_region();
+            return;
+        }
         match item {
             Monitor => {
                 self.look_for_monitors();
@@ -1993,6 +2062,17 @@ impl Form {
             if item == Resolution && all[n].0 == CUSTOM {
                 self.typed.replace(Some(String::new()));
                 return self.focus.set(Some(item));
+            }
+            if item == Source && all[n].0 == "Region" {
+                let has_saved = self.draft.borrow().config.region.is_some();
+                let before = self.draft.borrow().config.monitor.clone();
+                if has_saved {
+                    self.draft.borrow_mut().choose(Source, "Region");
+                } else if !self.pick_region() {
+                    self.draft.borrow_mut().config.monitor = before;
+                }
+                self.look_for_hdr();
+                return;
             }
             self.draft.borrow_mut().choose(item, &all[n].0);
             if matches!(item, Source | Monitor) {
@@ -2533,13 +2613,14 @@ impl Form {
                     self.draft.borrow_mut().config.output = folder;
                 }
             }
-            SaveKey | RecordKey | OnOffKey | DiscordKey | MicKey | ShotKey => {
+            SaveKey | RecordKey | OnOffKey | DiscordKey | MicKey | ShotKey | RegionKey => {
                 self.error.borrow_mut().clear();
                 self.listening.set(Some(item));
             }
             MicDevice if !self.draft.borrow().config.mic => {}
             PcDevice if !self.draft.borrow().config.pc_sound => {}
             MicFile if !self.draft.borrow().config.mic => {}
+            Quality | Resolution | Rate if config::is_region(&self.draft.borrow().config.monitor) && self.draft.borrow().config.region_auto => {}
             Quality | Resolution | Rate | Source | Monitor | Storage | DiscordFormat | PcSound | MicDevice | PcDevice | MicFile => self.choose(item),
             Games => self.choose_game(),
             Recorders => self.close_others(),
@@ -2655,7 +2736,7 @@ impl Form {
             (VK_LEFT | VK_RIGHT, Some(item @ (Length | Quality | Source | Monitor | Resolution | Rate | Bitrate | MicVolume | PcVolume | DiscordVolume | OwnVolume | MicDevice | PcDevice | Storage | DiscordFormat | PcSound | MicFile))) => {
                 self.draft.borrow_mut().step(item, vk == VK_RIGHT)
             }
-            (VK_SPACE | VK_RETURN, Some(item @ (Page(_) | Quality | Resolution | Storage | DiscordFormat | PcSound | Rate | Source | Monitor | MicDevice | PcDevice | Stretch | Hevc | Mouse | Mic | MicFile | DesktopFolder | Startup | Auto | Status | Boost | SaveKey | RecordKey | OnOffKey | DiscordKey | MicKey | ShotKey | Browse | Recorders | Update | Report | Log | Discord | Donate | Play(_) | Trim(_) | TrimSave | TrimBack | ForDiscord(_) | Delete(_) | DeleteCopy(_) | Select | SelectAll | SelectStop | DeleteSelected | Folder | Games | Cancel | Minimize | Maximize | Close | Save))) => {
+            (VK_SPACE | VK_RETURN, Some(item @ (Page(_) | Quality | Resolution | Storage | DiscordFormat | PcSound | Rate | Source | Monitor | MicDevice | PcDevice | Stretch | Hevc | Mouse | Mic | MicFile | DesktopFolder | Startup | Auto | Status | Boost | SaveKey | RecordKey | OnOffKey | DiscordKey | MicKey | ShotKey | RegionKey | Browse | Recorders | Update | Report | Log | Discord | Donate | Play(_) | Trim(_) | TrimSave | TrimBack | ForDiscord(_) | Delete(_) | DeleteCopy(_) | Select | SelectAll | SelectStop | DeleteSelected | Folder | Games | Cancel | Minimize | Maximize | Close | Save))) => {
                 return self.press(item);
             }
             (VK_RETURN, _) if self.trim.borrow().is_none() => return self.save(),
@@ -2681,6 +2762,7 @@ impl Form {
                         DiscordKey => &mut draft.config.discord_key,
                         MicKey => &mut draft.config.mic_key,
                         ShotKey => &mut draft.config.shot_key,
+                        RegionKey => &mut draft.config.region_key,
                         _ => &mut draft.config.on_off_key,
                     } = key;
                     *self.error.borrow_mut() = warning;
@@ -2698,13 +2780,25 @@ impl Form {
 
     fn check(&self, c: &Config) -> std::result::Result<(), String> {
         // An error is shown on the page where it can be fixed.
+        if config::is_region(&c.monitor) && c.region.is_none() {
+            self.page.set(RECORDING);
+            return Err("Pick a capture region first.".into());
+        }
         let page = self.page.replace(HOTKEYS);
-        let keys = [&c.save_key, &c.record_key, &c.on_off_key, &c.discord_key, &c.shot_key, &c.mic_key];
+        let keys = [&c.save_key, &c.record_key, &c.on_off_key, &c.discord_key, &c.shot_key, &c.mic_key, &c.region_key];
         if (1..keys.len()).any(|i| keys[..i].contains(&keys[i])) {
             return Err("The hotkeys must be different from each other.".into());
         }
-        // The last one is not taken without a microphone.
-        for Hotkey { text, modifiers, vk } in keys.into_iter().take(if c.mic { 7 } else { 6 }) {
+        let active = [
+            (true, &c.save_key),
+            (true, &c.record_key),
+            (true, &c.on_off_key),
+            (true, &c.discord_key),
+            (true, &c.shot_key),
+            (c.mic, &c.mic_key),
+            (config::is_region(&c.monitor), &c.region_key),
+        ];
+        for (_, Hotkey { text, modifiers, vk }) in active.into_iter().filter(|(used, _)| *used) {
             // The app's own hotkeys are off while this window is open, so a failure means another app.
             unsafe {
                 RegisterHotKey(Some(self.window), 1, HOT_KEY_MODIFIERS(*modifiers), *vk)
@@ -3302,5 +3396,26 @@ mod tests {
             let end = Layout { scroll: at.max_scroll(50), ..at };
             assert!(end.card(49)[3] <= end.bottom());
         }
+    }
+
+    #[test]
+    fn region_ui_toggles_auto_balanced_and_blocks_overrides() {
+        let mut d = draft();
+        d.choose(Source, "Region");
+        assert_eq!(d.label(Source), "Region");
+        assert_eq!(d.label(Monitor), "Pick region...");
+        d.config.region = Some(RegionTarget::Window { file: "th06".into(), name: "Touhou 6".into() });
+        assert_eq!(d.label(Monitor), "Touhou 6");
+        assert!(d.config.region_auto);
+        let (br, fps, res) = (d.config.bitrate_mbps, d.config.fps, d.config.video_size);
+        d.step(Bitrate, true);
+        d.step(Rate, true);
+        d.step(Resolution, true);
+        assert_eq!((d.config.bitrate_mbps, d.config.fps, d.config.video_size), (br, fps, res), "Auto-balanced blocks overrides");
+        d.step(Stretch, true);
+        assert!(!d.config.region_auto);
+        d.step(Bitrate, true);
+        assert_eq!(d.config.bitrate_mbps, br + 1, "Manual mode allows overrides");
+        assert_eq!(d.label(RegionKey), "Ctrl+F12");
     }
 }

@@ -430,6 +430,13 @@ fn auto_balanced(region: (u32, u32), config: &Config, tier: HardwareTier) -> ((u
     }
 }
 
+/// Estimates the auto-balanced settings for a region size without creating a D3D11 device.
+pub fn preview_auto_balanced(region: (u32, u32), config: &Config) -> ((u32, u32), u32, u32, u32) {
+    let has_chip = crate::encoder::available(true, false).is_ok_and(|e| !e.is_empty());
+    let tier = hardware_tier(has_chip, screens::primary_vram_mb(), crate::total_memory());
+    auto_balanced(region, config, tier)
+}
+
 /// Everything a recording needs, on one graphics card.
 struct Parts {
     device: ID3D11Device,

@@ -79,7 +79,8 @@ To remove Crust, turn off *Start with Windows* in the settings, quit it and dele
 - **Recording** for as long as you like
 - **Screenshots** with one key, and a page in the app to see, copy and delete them
 - **Up to 4K, and up to 240 FPS**, if your graphics card can keep up, or a size you type yourself
-- **Pick what to record**: *Display* for a whole monitor, or *Window* for only your game: *Game detected* for any game you play, or always the same one. Other open apps are on the list too. With *Window*, clips leave out the time while it is minimized. On Windows 10, *Window* most likely still records the whole screen
+- **Pick what to record**: *Display* for a whole monitor, *Window* for only your game (*Game detected* for any game you play, or always the same one; other open apps are on the list too), or *Region* to click a game window or drag a box on screen. With *Window*, clips leave out the time while it is minimized. On Windows 10, *Window* most likely still records the whole screen
+- **Auto-balanced region settings**: in *Region* mode, Crust can tune resolution, FPS, and bit rate to fit your box and graphics card without changing your main settings
 - **More than one monitor?** Pick one, or let Crust record the one you are playing on
 - **Game sound** from the output you pick, the microphone you pick, both, or only the microphone
 - **Game only**: leaves voice chat apps and music out of the clip while a game is running. **Game + Discord** keeps your friends in it, with their own volume
@@ -109,6 +110,7 @@ To remove Crust, turn off *Start with Windows* in the settings, quit it and dele
 | Ctrl+F7 | Copy the last clip for Discord |
 | Ctrl+F11 | Take a screenshot |
 | Ctrl+F6 | Turn the microphone on or off, when it is recorded |
+| Ctrl+F12 | Pick a new capture region, when *Region* is chosen |
 
 Right-click the icon near the clock for the menu.
 

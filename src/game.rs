@@ -92,6 +92,33 @@ pub fn open() -> Vec<(String, String)> {
     found
 }
 
+/// Visible non-system windows with their client area in virtual-screen coordinates, front to back.
+pub fn open_regions() -> Vec<(String, String, RECT)> {
+    unsafe extern "system" fn add(window: HWND, found: LPARAM) -> BOOL {
+        unsafe {
+            let found = &mut *(found.0 as *mut Vec<(String, String, RECT)>);
+            let mut hidden = 0u32;
+            let _ = DwmGetWindowAttribute(window, DWMWA_CLOAKED, &mut hidden as *mut _ as _, 4);
+            let tool = GetWindowLongW(window, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 != 0;
+            let game = Game { window, process: process_of(window) };
+            if IsWindowVisible(window).as_bool()
+                && !IsIconic(window).as_bool()
+                && hidden == 0
+                && !tool
+                && game.process != GetCurrentProcessId()
+                && let (Some(rect), Some(file), Some(name)) = (game.client_screen_rect(), game.file(), game.name())
+                && !SYSTEM.contains(&file.as_str())
+            {
+                found.push((file, name, rect));
+            }
+            true.into()
+        }
+    }
+    let mut found: Vec<(String, String, RECT)> = Vec::new();
+    let _ = unsafe { EnumWindows(Some(add), LPARAM(&mut found as *mut _ as isize)) };
+    found
+}
+
 fn process_of(window: HWND) -> u32 {
     let mut process = 0;
     unsafe { GetWindowThreadProcessId(window, Some(&mut process)) };

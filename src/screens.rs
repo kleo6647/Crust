@@ -165,6 +165,26 @@ pub fn adapter_vram_mb(device: &ID3D11Device) -> u64 {
     }
 }
 
+/// Dedicated video memory in MB for the first hardware DXGI adapter, without creating a D3D11 device.
+pub fn primary_vram_mb() -> u64 {
+    unsafe {
+        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else { return 0 };
+        let Ok(adapter) = factory.EnumAdapters1(0) else { return 0 };
+        adapter.GetDesc1().map_or(0, |d| (d.DedicatedVideoMemory as u64) >> 20)
+    }
+}
+
+/// Every active monitor's stable id and virtual-screen bounds.
+pub fn with_bounds() -> Vec<(String, RECT)> {
+    all()
+        .into_iter()
+        .filter_map(|s| {
+            let monitor = unsafe { MonitorFromPoint(s.corner, MONITOR_DEFAULTTOPRIMARY) };
+            Some((s.id, bounds(monitor)?))
+        })
+        .collect()
+}
+
 /// How many pixels a monitor has.
 pub fn size(wanted: &str) -> (u32, u32) {
     let mut about = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };

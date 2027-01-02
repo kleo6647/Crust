@@ -16,6 +16,7 @@ mod pack;
 mod pointer;
 mod others;
 mod popup;
+mod region;
 mod report;
 mod scale;
 mod screens;
@@ -71,6 +72,7 @@ const SMALL: usize = 7;
 const UPDATE: usize = 8;
 const MIC: usize = 9;
 const SHOT: usize = 10;
+const REGION_KEY: usize = 11;
 /// The timer that gives back start-up memory.
 const TRIM: usize = 2;
 /// The timer that looks for a new version: right after the start, then every hour, in case it was not possible before.
@@ -485,7 +487,7 @@ fn has_no_chip() -> bool {
 const HELD: usize = 16;
 
 fn unregister_hotkeys(window: HWND) {
-    for id in [SAVE, RECORD, ON_OFF, SMALL, MIC, SHOT] {
+    for id in [SAVE, RECORD, ON_OFF, SMALL, MIC, SHOT, REGION_KEY] {
         let _ = unsafe { UnregisterHotKey(Some(window), id as i32) };
     }
     hold_hotkeys(window, false, &[]);
@@ -504,7 +506,7 @@ fn hold_hotkeys(window: HWND, playing: bool, keys: &[(usize, &config::Hotkey)]) 
     }
     keys::listen(window, if playing { keys } else { &[] });
     if !playing {
-        for id in [SAVE, RECORD, ON_OFF, SMALL, MIC, SHOT] {
+        for id in [SAVE, RECORD, ON_OFF, SMALL, MIC, SHOT, REGION_KEY] {
             for held in more_held(0) {
                 let _ = unsafe { UnregisterHotKey(Some(window), (id + HELD * held as usize) as i32) };
             }
@@ -527,9 +529,17 @@ fn hotkeys(on: bool, config: &Config) -> Vec<(usize, &config::Hotkey)> {
         (SAVE, &config.save_key),
         (RECORD, &config.record_key),
         (SHOT, &config.shot_key),
-        (MIC, &config.mic_key),
     ];
-    keys.truncate(if !on { 2 } else if config.mic { 6 } else { 5 });
+    if !on {
+        keys.truncate(2);
+        return keys;
+    }
+    if config.mic {
+        keys.push((MIC, &config.mic_key));
+    }
+    if config::is_region(&config.monitor) {
+        keys.push((REGION_KEY, &config.region_key));
+    }
     keys
 }
 
@@ -692,6 +702,30 @@ fn command(window: HWND, id: usize) {
         SHOT => APP.with_borrow_mut(|a| a.as_mut().unwrap().take_screenshot()),
         RECORD => APP.with_borrow_mut(|a| a.as_mut().unwrap().toggle_recording()),
         MIC => APP.with_borrow_mut(|a| a.as_mut().unwrap().toggle_mic()),
+        REGION_KEY => {
+            let config = APP.with_borrow(|a| a.as_ref().map(|a| a.config.clone()));
+            if let Some(config) = config {
+                let target = Window(window);
+                std::thread::spawn(move || {
+                    if let Some(picked) = region::pick(&config) {
+                        let file = config::file(&app_folder());
+                        let saved = config::load(&file, false).and_then(|mut c| {
+                            c.monitor = config::REGION.into();
+                            c.region = Some(picked.target);
+                            c.region_auto = picked.auto_balance;
+                            config::save(&file, &c)
+                        });
+                        match saved {
+                            Ok(()) => {
+                                let target = target;
+                                let _ = unsafe { PostMessageW(Some(target.0), WM_SETTINGS_DONE, WPARAM(1), LPARAM(0)) };
+                            }
+                            Err(e) => log(&format!("Region key: {e}")),
+                        }
+                    }
+                });
+            }
+        }
         FOLDER => {
             let folder = APP.with_borrow(|a| a.as_ref().unwrap().config.output.clone());
             let _ = std::fs::create_dir_all(&folder);
