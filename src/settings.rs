@@ -8,7 +8,10 @@ use crate::screens;
 use crate::status;
 use crate::trim::{self, End, Trimmer};
 use crate::update::{self, Release};
+use crate::youtube;
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
@@ -36,6 +39,8 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_FETCHED: u32 = WM_APP;
 /// A trimmed clip is ready.
 pub const WM_TRIMMED: u32 = WM_APP + 1;
+/// A clip got further on its way to YouTube.
+pub const WM_UPLOAD: u32 = WM_APP + 2;
 /// The next picture of the clip that is played while trimming.
 pub const WM_PLAYS: u32 = WM_APP + 8;
 /// The timer that looks whether other recorders closed.
@@ -196,6 +201,8 @@ enum Item {
     DeleteCopy(usize),
     /// Opens it to cut it shorter.
     Trim(usize),
+    /// Puts it on YouTube, or copies the link.
+    YouTube(usize),
     /// The picture: plays what will be kept.
     TrimPlay,
     /// Where the shorter clip starts and stops, and what to do with it.
@@ -365,7 +372,7 @@ impl Layout {
                 _ => [r - 132, t, r, t + 32],
             };
         }
-        if let Play(n) | ForDiscord(n) | Delete(n) | DeleteCopy(n) | Trim(n) = item {
+        if let Play(n) | ForDiscord(n) | Delete(n) | DeleteCopy(n) | Trim(n) | YouTube(n) = item {
             let [l, t, r, b] = self.card(n);
             let icons = b - CAPTION + 9;
             return match item {
@@ -373,6 +380,8 @@ impl Layout {
                 ForDiscord(_) => [r - 54, icons, r - 28, icons + 28],
                 Trim(_) => [r - 82, icons, r - 56, icons + 28],
                 DeleteCopy(_) => [r - 110, icons, r - 84, icons + 28],
+                // On the picture, because the name needs the rest of the room under it.
+                YouTube(_) => [r - 34, t + 6, r - 6, t + 34],
                 _ => [l, t, r, b],
             };
         }
@@ -878,6 +887,10 @@ struct Form {
     hdr: Cell<bool>,
     /// Which clips have a Discord copy.
     copies: RefCell<Vec<bool>>,
+    /// The address of every clip's video on YouTube. Empty when uploading is not set up.
+    videos: RefCell<Vec<Option<String>>>,
+    /// The clips on their way there, and how far they are.
+    uploads: RefCell<HashMap<isize, u32>>,
     others: RefCell<Others>,
     closing: Cell<Closing>,
     /// Changed by the thread that downloads, with what went wrong.
@@ -985,6 +998,8 @@ pub fn open(
             game: RefCell::default(),
             hdr: Cell::default(),
             copies: RefCell::new(Vec::new()),
+            videos: RefCell::default(),
+            uploads: RefCell::default(),
             others: RefCell::default(),
             closing: Cell::default(),
             news: Arc::new(Mutex::new((News::Unknown, String::new()))),
@@ -1474,6 +1489,9 @@ impl Painter<'_> {
             let (copy, delete) = (self.hover(ForDiscord(n)), self.hover(Delete(n)));
             let cut = self.hover(Trim(n));
             let (has_copy, delete_copy) = (self.form.copies.borrow().get(n) == Some(&true), self.hover(DeleteCopy(n)));
+            let video = self.form.videos.borrow().get(n).map(Option::is_some);
+            let uploading = self.form.uploads.borrow().get(&youtube::number_of(path)).map(|u| youtube::words(*u));
+            let tube = self.hover(YouTube(n));
             let (small, rgb) = match () {
                 _ if asking => ("Delete forever?", ERROR),
                 _ if cut => ("Trim", ACCENT),
@@ -1482,6 +1500,8 @@ impl Painter<'_> {
                 _ if copy && has_copy => ("For Discord", ACCENT),
                 _ if copy && shots => ("Copy", ACCENT),
                 _ if copy => ("Copy for Discord", ACCENT),
+                _ if uploading.is_some() => (uploading.as_deref().unwrap(), ACCENT),
+                _ if tube => (if video == Some(true) { "Copy link" } else { "Put on YouTube" }, ACCENT),
                 _ => (time.as_str(), DIM),
             };
             let line = DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS;
@@ -1503,6 +1523,10 @@ impl Painter<'_> {
             }
             if !shots {
                 self.clip_icon(Trim(n), if cut { ACCENT } else { DIM });
+            }
+            if let Some(there) = video {
+                self.round(self.at.area(YouTube(n)), 7, SIDE, true);
+                self.clip_icon(YouTube(n), if tube { ACCENT } else if there { WHITE } else { DIM });
             }
             self.clip_icon(ForDiscord(n), if copy { ACCENT } else { DIM });
             self.clip_icon(Delete(n), if asking || delete { ERROR } else { DIM });
@@ -1577,6 +1601,13 @@ impl Painter<'_> {
                     lines(&[(4.5, 7.0), (19.5, 7.0)]);
                     lines(&[(9.5, 7.0), (9.5, 4.0), (14.5, 4.0), (14.5, 7.0)]);
                     lines(&[(6.5, 7.0), (7.3, 20.0), (16.7, 20.0), (17.5, 7.0)]);
+                }
+                // A screen with a play sign.
+                YouTube(_) => {
+                    let path = crate::popup::rounded(left + 2.5 * scale, top + 5.0 * scale, 19.0 * scale, 14.0 * scale, 3.6 * scale);
+                    GdipDrawPath(self.graphics, pen, path);
+                    GdipDeletePath(path);
+                    lines(&[(10.2, 9.3), (14.9, 12.0), (10.2, 14.7), (10.2, 9.3)]);
                 }
                 _ => {
                     let path = crate::popup::rounded(left + 9.0 * scale, top + 9.0 * scale, 11.0 * scale, 11.0 * scale, 2.8 * scale);
@@ -1911,6 +1942,9 @@ impl Form {
                 if self.copies.borrow().get(n) == Some(&true) {
                     items.push((DeleteCopy(n), at.area(DeleteCopy(n))));
                 }
+                if self.videos.borrow().get(n).is_some() {
+                    items.push((YouTube(n), at.area(YouTube(n))));
+                }
             }
         }
         items
@@ -1930,7 +1964,7 @@ impl Form {
         let clips = HEADER_HEIGHT..self.layout().bottom();
         // The last one, because the icons are on top of their card.
         self.items().into_iter().rfind(|(i, [l, t, r, b])| {
-            (*l..*r).contains(&x) && (*t..*b).contains(&y) && (!matches!(i, Select | Play(_) | Trim(_) | ForDiscord(_) | Delete(_) | DeleteCopy(_)) || clips.contains(&y))
+            (*l..*r).contains(&x) && (*t..*b).contains(&y) && (!matches!(i, Select | Play(_) | Trim(_) | YouTube(_) | ForDiscord(_) | Delete(_) | DeleteCopy(_)) || clips.contains(&y))
         })
     }
 
@@ -2085,6 +2119,22 @@ impl Form {
         self.copies.replace(self.clips.borrow().iter().map(|c| !is_shot(c) && crate::small::copy_name(c).exists()).collect());
     }
 
+    fn look_for_videos(&self) {
+        let usable = self.page.get() == CLIPS && youtube::is_set_up();
+        self.videos.replace(if usable { youtube::videos(&self.clips.borrow()) } else { Vec::new() });
+    }
+
+    /// Keeps up with a clip on its way to YouTube.
+    fn uploading(&self, clip: isize, how_far: u32) {
+        if how_far == youtube::ENDED {
+            self.uploads.borrow_mut().remove(&clip);
+            self.look_for_videos();
+        } else {
+            self.uploads.borrow_mut().insert(clip, how_far);
+        }
+        self.redraw();
+    }
+
     fn look_for_clips(&self) {
         let output = self.original.borrow().output.clone();
         let all = if self.page.get() == SCREENSHOTS { crate::small::screenshots(&output) } else { crate::small::clips(&output) };
@@ -2106,6 +2156,7 @@ impl Form {
         self.clip_sizes.replace(sizes);
         self.games.replace(games);
         self.look_for_copies();
+        self.look_for_videos();
         // The list may have moved.
         self.deleting.set(None);
         self.scroll_to(self.scroll.get());
@@ -2521,6 +2572,22 @@ impl Form {
                     *self.error.borrow_mut() = e;
                 }
             }
+            YouTube(n) => {
+                let clip = self.clips.borrow()[n].clone();
+                // The list is empty once the file of the project is gone.
+                let video = self.videos.borrow().get(n).cloned().flatten();
+                if let Some(address) = video {
+                    match crate::small::copy_text(self.window, &address) {
+                        Ok(()) => drop(crate::toast::show("Link copied", crate::toast::Look::On, None)),
+                        Err(e) => *self.error.borrow_mut() = e.message(),
+                    }
+                } else if let Entry::Vacant(new) = self.uploads.borrow_mut().entry(youtube::number_of(&clip)) {
+                    match crate::start_again(&["youtube", &clip.display().to_string()]) {
+                        Ok(()) => drop(new.insert(youtube::WAITS)),
+                        Err(e) => *self.error.borrow_mut() = e,
+                    }
+                }
+            }
             Folder => {
                 let folder = self.original.borrow().output.clone();
                 let _ = std::fs::create_dir_all(&folder);
@@ -2644,7 +2711,7 @@ impl Form {
                 };
                 self.focus.set(Some(items[at]));
                 self.keyboard.set(true);
-                if let item @ (Play(_) | Trim(_) | ForDiscord(_) | Delete(_) | DeleteCopy(_)) = items[at] {
+                if let item @ (Play(_) | Trim(_) | YouTube(_) | ForDiscord(_) | Delete(_) | DeleteCopy(_)) = items[at] {
                     // Scrolls to it.
                     let layout = self.layout();
                     let [_, t, _, b] = layout.area(item);
@@ -2655,7 +2722,7 @@ impl Form {
             (VK_LEFT | VK_RIGHT, Some(item @ (Length | Quality | Source | Monitor | Resolution | Rate | Bitrate | MicVolume | PcVolume | DiscordVolume | OwnVolume | MicDevice | PcDevice | Storage | DiscordFormat | PcSound | MicFile))) => {
                 self.draft.borrow_mut().step(item, vk == VK_RIGHT)
             }
-            (VK_SPACE | VK_RETURN, Some(item @ (Page(_) | Quality | Resolution | Storage | DiscordFormat | PcSound | Rate | Source | Monitor | MicDevice | PcDevice | Stretch | Hevc | Mouse | Mic | MicFile | DesktopFolder | Startup | Auto | Status | Boost | SaveKey | RecordKey | OnOffKey | DiscordKey | MicKey | ShotKey | Browse | Recorders | Update | Report | Log | Discord | Donate | Play(_) | Trim(_) | TrimSave | TrimBack | ForDiscord(_) | Delete(_) | DeleteCopy(_) | Select | SelectAll | SelectStop | DeleteSelected | Folder | Games | Cancel | Minimize | Maximize | Close | Save))) => {
+            (VK_SPACE | VK_RETURN, Some(item @ (Page(_) | Quality | Resolution | Storage | DiscordFormat | PcSound | Rate | Source | Monitor | MicDevice | PcDevice | Stretch | Hevc | Mouse | Mic | MicFile | DesktopFolder | Startup | Auto | Status | Boost | SaveKey | RecordKey | OnOffKey | DiscordKey | MicKey | ShotKey | Browse | Recorders | Update | Report | Log | Discord | Donate | Play(_) | Trim(_) | YouTube(_) | TrimSave | TrimBack | ForDiscord(_) | Delete(_) | DeleteCopy(_) | Select | SelectAll | SelectStop | DeleteSelected | Folder | Games | Cancel | Minimize | Maximize | Close | Save))) => {
                 return self.press(item);
             }
             (VK_RETURN, _) if self.trim.borrow().is_none() => return self.save(),
@@ -2951,6 +3018,7 @@ extern "system" fn on_message(window: HWND, message: u32, wparam: WPARAM, lparam
         WM_DPICHANGED => f.rescale(wparam.0 as u16 as i32, unsafe { *(lparam.0 as *const RECT) }),
         WM_FETCHED => f.install(),
         WM_TRIMMED if f.page.get() == CLIPS => f.look_for_clips(),
+        WM_UPLOAD => f.uploading(lparam.0, wparam.0 as u32),
         WM_CLOSE => f.close(),
         _ => return default(),
     }
@@ -3270,7 +3338,7 @@ mod tests {
             let at = Layout { width, height, ..NORMAL };
             let mut items: Vec<_> = ITEMS.iter().map(|(i, p, _)| (*i, *p, at.area(*i))).collect();
             // The icons are on top of their own card, so the cards are checked apart.
-            items.extend((0..6).flat_map(|n| [Trim(n), ForDiscord(n), Delete(n), DeleteCopy(n)]).map(|i| (i, ALL + 1, at.area(i))));
+            items.extend((0..6).flat_map(|n| [Trim(n), YouTube(n), ForDiscord(n), Delete(n), DeleteCopy(n)]).map(|i| (i, ALL + 1, at.area(i))));
             items.extend((0..6).map(|n| (Play(n), ALL + 2, at.area(Play(n)))));
             for (n, (a, page, [l, t, r, b])) in items.iter().enumerate() {
                 assert!(*l >= 0 && *t >= 0 && l < r && t < b && *r <= width && (*page > ALL || *b <= height), "{a:?}");
