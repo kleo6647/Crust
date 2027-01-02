@@ -58,6 +58,8 @@ pub struct Pointer {
     cursor: HCURSOR,
     /// The point of the shape that clicks.
     tip: POINT,
+    /// Top-left offset of an active crop on the monitor.
+    origin: POINT,
     /// Whether any of it is on the screen.
     seen: bool,
     /// For brightness and for colour, each for what covers the picture and what turns it around.
@@ -90,6 +92,7 @@ impl Pointer {
                 mouse: Mouse::new(device)?,
                 cursor: HCURSOR::default(),
                 tip: POINT::default(),
+                origin: POINT::default(),
                 seen: false,
                 shaders: [[shader(0, s!("cover"))?, shader(0, s!("turn"))?], [shader(1, s!("cover"))?, shader(1, s!("turn"))?]],
                 cover: blend(device, D3D11_BLEND_ONE, D3D11_BLEND_INV_SRC_ALPHA)?,
@@ -97,6 +100,10 @@ impl Pointer {
                 targets: RefCell::default(),
             })
         }
+    }
+
+    pub fn set_origin(&mut self, origin: POINT) {
+        self.origin = origin;
     }
 
     /// Looks where the mouse is now. True when that changes the picture.
@@ -125,7 +132,7 @@ impl Pointer {
             let at = POINT { x: now.ptScreenPos.x - corner.left - self.tip.x, y: now.ptScreenPos.y - corner.top - self.tip.y };
             let moved = other_shape || at != self.mouse.at;
             self.mouse.at = at;
-            let before = std::mem::replace(&mut self.seen, is_on(at, self.mouse.size, screen));
+            let before = std::mem::replace(&mut self.seen, is_on(relative_at(at, self.origin), self.mouse.size, screen));
             Ok(moved && self.seen || before != self.seen)
         }
     }
@@ -136,7 +143,7 @@ impl Pointer {
         if !self.seen {
             return Ok(());
         }
-        let (c, at) = (&self.context, self.mouse.at);
+        let (c, at) = (&self.context, relative_at(self.mouse.at, self.origin));
         let scale = ((area.right - area.left) as f32 / screen.0 as f32, (area.bottom - area.top) as f32 / screen.1 as f32);
         let parts = self.parts(picture, slice)?;
         unsafe {
@@ -215,6 +222,11 @@ impl Pointer {
     }
 }
 
+/// Cursor position relative to the active crop origin.
+fn relative_at(at: POINT, origin: POINT) -> POINT {
+    POINT { x: at.x - origin.x, y: at.y - origin.y }
+}
+
 /// Whether the mouse covers any of the picture, and not only another monitor.
 fn is_on(at: POINT, size: (u32, u32), picture: (u32, u32)) -> bool {
     let on = |from: i32, length: u32, most: u32| length > 0 && from < most as i32 && from + length as i32 > 0;
@@ -291,6 +303,16 @@ mod tests {
         assert!(on(100, 50) && on(-10, 1070));
         assert!(!on(1920, 5) && !on(-500, 5) && !on(-32, 5));
         assert!(!is_on(POINT { x: 5, y: 5 }, (0, 0), (1920, 1080)));
+    }
+
+    #[test]
+    fn cursor_offset_tracks_crop_origin() {
+        let origin = POINT { x: 400, y: 200 };
+        let inside = relative_at(POINT { x: 520, y: 260 }, origin);
+        assert_eq!((inside.x, inside.y), (120, 60));
+        assert!(is_on(inside, (32, 32), (800, 600)));
+        let outside = relative_at(POINT { x: 300, y: 260 }, origin);
+        assert!(!is_on(outside, (32, 32), (800, 600)));
     }
 
     /// Drawn on the picture for the encoder, the mouse has to look like one that was on the screen before. Needs a

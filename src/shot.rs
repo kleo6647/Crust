@@ -2,6 +2,7 @@
 
 use std::path::Path;
 use std::time::{Duration, Instant};
+use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::Win32::Graphics::Dxgi::DXGI_ERROR_WAS_STILL_DRAWING;
@@ -26,11 +27,12 @@ pub struct Shot {
 
 impl Shot {
     /// Only asks for the copy, so the video goes on.
-    pub fn take(device: &ID3D11Device, picture: &ID3D11Texture2D) -> Result<Self> {
+    pub fn take(device: &ID3D11Device, picture: &ID3D11Texture2D, crop: Option<RECT>) -> Result<Self> {
         unsafe {
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             picture.GetDesc(&mut desc);
-            let size = (desc.Width, desc.Height);
+            let region = clamp_crop(crop, (desc.Width, desc.Height));
+            let size = region.map_or((desc.Width, desc.Height), |b| (b.right - b.left, b.bottom - b.top));
             desc = D3D11_TEXTURE2D_DESC {
                 Width: size.0,
                 Height: size.1,
@@ -45,7 +47,10 @@ impl Shot {
             let mut copy = None;
             device.CreateTexture2D(&desc, None, Some(&mut copy))?;
             let (copy, context) = (copy.unwrap(), device.GetImmediateContext()?);
-            context.CopyResource(&copy, picture);
+            match region {
+                Some(b) => context.CopySubresourceRegion(&copy, 0, 0, 0, 0, picture, 0, Some(&b)),
+                None => context.CopyResource(&copy, picture),
+            }
             Ok(Shot { context, copy, size })
         }
     }
@@ -67,6 +72,16 @@ impl Shot {
             result
         }
     }
+}
+
+/// Clamps an optional crop rectangle into the texture dimensions.
+fn clamp_crop(crop: Option<RECT>, (width, height): (u32, u32)) -> Option<D3D11_BOX> {
+    let r = crop?;
+    let left = r.left.clamp(0, width as i32) as u32;
+    let top = r.top.clamp(0, height as i32) as u32;
+    let right = r.right.clamp(0, width as i32) as u32;
+    let bottom = r.bottom.clamp(0, height as i32) as u32;
+    (right > left && bottom > top).then_some(D3D11_BOX { left, top, front: 0, right, bottom, back: 1 })
 }
 
 /// As high as the screen, and as wide as the video would show it.
@@ -114,6 +129,17 @@ mod tests {
         assert_eq!(shape((1568, 1080), Some((1920, 1080))), (1920, 1080));
         assert_eq!(shape((2560, 1440), Some((1920, 1080))), (2560, 1440));
         assert_eq!(shape((1366, 768), None), (1366, 768));
+    }
+
+    #[test]
+    fn clamps_crop_boxes_to_texture_bounds() {
+        assert_eq!(clamp_crop(None, (1920, 1080)), None);
+        let b = clamp_crop(Some(RECT { left: 100, top: 50, right: 900, bottom: 650 }), (1920, 1080)).unwrap();
+        assert_eq!((b.left, b.top, b.right, b.bottom, b.front, b.back), (100, 50, 900, 650, 0, 1));
+        let b = clamp_crop(Some(RECT { left: -20, top: -10, right: 2000, bottom: 1200 }), (1920, 1080)).unwrap();
+        assert_eq!((b.left, b.top, b.right, b.bottom), (0, 0, 1920, 1080));
+        assert_eq!(clamp_crop(Some(RECT { left: 500, top: 100, right: 500, bottom: 300 }), (1920, 1080)), None);
+        assert_eq!(clamp_crop(Some(RECT { left: 600, top: 400, right: 200, bottom: 100 }), (1920, 1080)), None);
     }
 
     #[test]

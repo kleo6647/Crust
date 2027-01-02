@@ -1,9 +1,10 @@
 //! The monitors that can be recorded.
 
 use windows::Win32::Devices::Display::*;
-use windows::Win32::Foundation::{ERROR_SUCCESS, POINT};
+use windows::Win32::Foundation::{ERROR_SUCCESS, POINT, RECT};
+use windows::Win32::Graphics::Direct3D11::ID3D11Device;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
-use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput, IDXGIOutput6};
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIOutput, IDXGIOutput6};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::HiDpi::*;
 use windows::core::{Interface, PCWSTR};
@@ -137,6 +138,33 @@ pub fn dpi(monitor: HMONITOR) -> i32 {
     x as i32
 }
 
+/// Virtual screen bounds of a monitor.
+pub fn bounds(monitor: HMONITOR) -> Option<RECT> {
+    let mut about = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    unsafe { GetMonitorInfoW(monitor, &mut about) }.as_bool().then_some(about.rcMonitor)
+}
+
+/// Converts a virtual-screen rectangle into an even-aligned crop rectangle relative to `monitor_rect`.
+pub fn to_monitor_crop(monitor_rect: RECT, screen_rect: RECT, capture_size: (u32, u32)) -> Option<[u32; 4]> {
+    crate::config::normalize_rect(
+        screen_rect.left - monitor_rect.left,
+        screen_rect.top - monitor_rect.top,
+        screen_rect.right - screen_rect.left,
+        screen_rect.bottom - screen_rect.top,
+        capture_size,
+    )
+}
+
+/// Dedicated video memory in MB for the adapter backing `device`, or 0 if unavailable.
+pub fn adapter_vram_mb(device: &ID3D11Device) -> u64 {
+    unsafe {
+        let Ok(dxgi) = device.cast::<IDXGIDevice>() else { return 0 };
+        let Ok(adapter) = dxgi.GetAdapter() else { return 0 };
+        let Ok(adapter1) = adapter.cast::<IDXGIAdapter1>() else { return 0 };
+        adapter1.GetDesc1().map_or(0, |d| (d.DedicatedVideoMemory as u64) >> 20)
+    }
+}
+
 /// How many pixels a monitor has.
 pub fn size(wanted: &str) -> (u32, u32) {
     let mut about = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
@@ -155,6 +183,15 @@ mod tests {
         let mut screens = ["", "LG", "Dell", "LG"].map(screen);
         name_apart(&mut screens);
         assert_eq!(screens.map(|s| s.name), ["Built-in screen", "LG (1)", "Dell", "LG (2)"]);
+    }
+
+    #[test]
+    fn converts_screen_rect_to_monitor_crop() {
+        let primary = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        assert_eq!(to_monitor_crop(primary, RECT { left: 200, top: 100, right: 1000, bottom: 700 }, (1920, 1080)), Some([200, 100, 800, 600]));
+        let left_monitor = RECT { left: -1920, top: 0, right: 0, bottom: 1080 };
+        assert_eq!(to_monitor_crop(left_monitor, RECT { left: -1520, top: 240, right: -720, bottom: 840 }, (1920, 1080)), Some([400, 240, 800, 600]));
+        assert_eq!(to_monitor_crop(primary, RECT { left: -100, top: -50, right: 540, bottom: 430 }, (1920, 1080)), Some([0, 0, 540, 430]));
     }
 
     /// Needs a monitor, which the PC that builds the releases may not have.
