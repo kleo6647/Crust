@@ -6,3 +6,6 @@
 /update.txt
 /Crust.exe
 /Crust.old.exe
+/client_secret*.json
+/youtube-login.dat
+/youtube.txt

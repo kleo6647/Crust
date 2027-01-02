@@ -21,20 +21,25 @@ pub struct Release {
     sha256: String,
 }
 
-/// Windows' own curl does the downloading, so no network code is loaded while playing.
-fn download(address: &str) -> Result<Vec<u8>, String> {
+/// Windows' own curl goes online, so no network code is loaded while playing.
+pub fn curl() -> Command {
     let windows = std::env::var_os("SystemRoot").map_or_else(|| "C:\\Windows".into(), PathBuf::from);
-    let result = Command::new(windows.join("System32\\curl.exe"))
-        .args(["--fail", "--silent", "--show-error", "--location", "--proto", "=https", "--user-agent", "Crust"])
+    let mut curl = Command::new(windows.join("System32\\curl.exe"));
+    curl.args(["--silent", "--show-error", "--user-agent", "Crust"]).creation_flags(CREATE_NO_WINDOW.0);
+    curl
+}
+
+fn download(address: &str) -> Result<Vec<u8>, String> {
+    let result = curl()
+        .args(["--fail", "--location", "--proto", "=https"])
         .args(["--connect-timeout", "10", "--max-time", "120", "--max-filesize", "50000000", address])
-        .creation_flags(CREATE_NO_WINDOW.0)
         .output()
         .map_err(|e| e.to_string())?;
     if result.status.success() { Ok(result.stdout) } else { Err(String::from_utf8_lossy(&result.stderr).trim().into()) }
 }
 
 /// The first text with this name. Quotes inside of texts have a backslash, so they are never taken for a name.
-fn field<'a>(json: &'a str, name: &str) -> Option<&'a str> {
+pub fn field<'a>(json: &'a str, name: &str) -> Option<&'a str> {
     let after = &json[json.find(&format!("\"{name}\""))? + name.len() + 2..];
     after.trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?.split('"').next()
 }
@@ -109,10 +114,15 @@ pub fn look() -> Result<Option<Release>, String> {
     read(&String::from_utf8_lossy(&download(LATEST)?), VERSION)
 }
 
-fn sha256(data: &[u8]) -> String {
+/// The SHA-256 of it.
+pub fn hash(data: &[u8]) -> [u8; 32] {
     let mut hash = [0; 32];
     let _ = unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, data, &mut hash) };
-    hash.iter().map(|b| format!("{b:02x}")).collect()
+    hash
+}
+
+fn sha256(data: &[u8]) -> String {
+    hash(data).iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Where the new app waits until it takes the place of this one, and where this one goes then.

@@ -28,7 +28,7 @@
 
 <br>
 
-One small file, no account, no ads, no watermark, and it only goes online to look for a new version. If Discord is open, it also tells Discord on your PC which game you play, which you can [turn off](#good-to-know).
+One small file, no account, no ads, no watermark, and it only goes online to look for a new version. If Discord is open, it also tells Discord on your PC which game you play, which you can [turn off](#good-to-know). Clips go to YouTube only if you [set that up](#youtube) and click the button.
 
 **Lighter on RAM and CPU than NVIDIA's instant replay, Medal and Outplayed**, going by [these numbers](#compared-with-other-recorders).
 
@@ -87,6 +87,7 @@ To remove Crust, turn off *Start with Windows* in the settings, quit it and dele
 - **Separate sound** of the game and your microphone for editing, if you want it: as files, or as extra tracks in the video
 - **Constant quality** if you want it, so calm scenes take less space (NVIDIA only)
 - **Copy for Discord**: one key makes a copy of the last clip that is under 20 MB. Paste it into a chat with Ctrl+V.
+- **Put on YouTube**: one click uploads a clip to your own channel as an unlisted video, another one copies its link, if you [set it up](#youtube)
 - **Discord status**: your profile shows the game you play, with its picture, and that Crust is on
 - **Sorted by game**, each in its own folder, and one for desktop clips if you want it
 - **All your clips in one place**: watch, trim, copy or delete them right in the app, also several at once. Deleted clips are gone for good, they do not go to the Recycle Bin.
@@ -111,6 +112,23 @@ To remove Crust, turn off *Start with Windows* in the settings, quit it and dele
 | Ctrl+F6 | Turn the microphone on or off, when it is recorded |
 
 Right-click the icon near the clock for the menu.
+
+## YouTube
+
+Crust can put clips on your own YouTube channel, to keep them and look back at them years later. It is off until you give Crust a Google project of your own, which is free and takes about five minutes:
+
+1. Make a project at [console.cloud.google.com](https://console.cloud.google.com/projectcreate), and turn on the [YouTube Data API v3](https://console.cloud.google.com/apis/library/youtube.googleapis.com) in it.
+2. Open [Google Auth Platform](https://console.cloud.google.com/auth/overview), click *Get started*, and choose *External*. Then open *Audience* and add the Google account of your channel under *Test users*.
+3. Under *Clients*, make one for a *Desktop app* and download its JSON file right away, because Google only offers it once.
+4. Put that file next to `Crust.exe`. Keep its name, which starts with `client_secret`, and don't share it.
+
+Every picture on the Clips page then has a YouTube button. The first click opens your browser to sign in. Google warns that it has not checked the app, because it is your own. After that one click uploads a clip, and another one copies the link.
+
+- The videos are unlisted: anyone with the link can watch them, but they are not on your channel page or in the search. You can change that for each video in YouTube Studio.
+- Google allows about 100 uploads a day for your project. YouTube also limits every channel, some to about 10 a day.
+- Google ends the sign-in after 7 days, and the next click opens your browser again. Only a published project keeps it, and for that Google wants a website of your own with a privacy policy.
+- Crust may only add videos. It can't see or delete any, so deleting a clip in Crust leaves its video on YouTube.
+- Your sign-in is in `youtube-login.dat`, encrypted for your Windows user. `youtube.txt` lists what was uploaded. Remove a line there to upload that clip again.
 
 ## How light is it?
 

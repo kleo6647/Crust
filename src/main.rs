@@ -28,6 +28,7 @@ mod toast;
 mod trim;
 mod update;
 mod video;
+mod youtube;
 
 use buffer::{Buffer, Shared};
 use config::Config;
@@ -965,6 +966,13 @@ fn start() -> std::result::Result<(), String> {
     if arguments.first().is_some_and(|a| a == "trim") {
         let config = config::load(&config::file(&app_folder()), false)?;
         trim::run(&arguments[1..], config.own_volume);
+        return Ok(());
+    }
+    if let [what, clip, title @ ..] = &arguments[..]
+        && what == "youtube"
+    {
+        let config = config::load(&config::file(&app_folder()), false)?;
+        youtube::run(config.own_volume, clip.as_ref(), title.first().map(String::as_str));
         return Ok(());
     }
     let on = arguments.first().is_none_or(|a| a != "off");

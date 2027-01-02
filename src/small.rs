@@ -10,7 +10,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
-use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HANDLE, POINT};
+use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, POINT};
 use windows::Win32::Graphics::Direct3D11::{D3D11_DECODER_PROFILE_HEVC_VLD_MAIN, ID3D11Texture2D, ID3D11VideoDevice};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12;
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
@@ -19,7 +19,7 @@ use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
-use windows::Win32::System::Ole::CF_HDROP;
+use windows::Win32::System::Ole::{CF_HDROP, CF_UNICODETEXT, CLIPBOARD_FORMAT};
 use windows::Win32::System::Threading::{BELOW_NORMAL_PRIORITY_CLASS, CreateMutexW, GetCurrentProcess, SetPriorityClass};
 use windows::Win32::UI::Shell::DROPFILES;
 use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE};
@@ -52,7 +52,7 @@ pub fn run(folder: &Path, volume: u32, hevc: bool, clip: Option<PathBuf>) {
     };
     let (text, notes, copy) = match clip.or_else(|| newest(folder)) {
         None => ("No clip to copy yet", sound::PROBLEM, None),
-        Some(clip) => match copy_of(&clip, hevc).and_then(|c| to_clipboard(&c).map(|_| c).map_err(|e| e.message().to_string())) {
+        Some(clip) => match copy_of(&clip, hevc).and_then(|c| copy_file(&c).map(|_| c).map_err(|e| e.message().to_string())) {
             Ok(copy) => ("Copied|Press Ctrl+V in Discord", sound::SAVED, Some(copy)),
             Err(e) => {
                 crate::log(&format!("Discord copy: {e}"));
@@ -181,11 +181,18 @@ fn file_list(path: &Path) -> Vec<u8> {
     data
 }
 
-fn to_clipboard(path: &Path) -> Result<()> {
-    let data = file_list(path);
+fn copy_file(path: &Path) -> Result<()> {
+    // The clipboard needs a window as its owner.
+    let owner = unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), None, WINDOW_STYLE(0), 0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None) }?;
+    to_clipboard(owner, CF_HDROP, &file_list(path))
+}
+
+pub fn copy_text(owner: HWND, text: &str) -> Result<()> {
+    to_clipboard(owner, CF_UNICODETEXT, &text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect::<Vec<_>>())
+}
+
+fn to_clipboard(owner: HWND, format: CLIPBOARD_FORMAT, data: &[u8]) -> Result<()> {
     unsafe {
-        // The clipboard needs a window as its owner.
-        let owner = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), None, WINDOW_STYLE(0), 0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None)?;
         // Another app may have it open for a moment.
         let mut opened = OpenClipboard(Some(owner));
         for _ in 0..20 {
@@ -202,7 +209,7 @@ fn to_clipboard(path: &Path) -> Result<()> {
             std::ptr::copy_nonoverlapping(data.as_ptr(), GlobalLock(memory) as *mut u8, data.len());
             let _ = GlobalUnlock(memory);
             // Windows owns the memory now.
-            SetClipboardData(CF_HDROP.0 as u32, Some(HANDLE(memory.0)))?;
+            SetClipboardData(format.0 as u32, Some(HANDLE(memory.0)))?;
             Ok(())
         };
         let result = put();
