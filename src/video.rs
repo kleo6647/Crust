@@ -1,5 +1,5 @@
 use crate::buffer::{SECOND, Shared, VideoFormat};
-use crate::config::{ACTIVE, Config, only_window};
+use crate::config::{ACTIVE, Config, RegionTarget, only_window};
 use crate::duplicate::{Duplicate, Next};
 use crate::game::Game;
 use crate::encoder::{DIRECT, Encoder, REUSE, Settings};
@@ -64,13 +64,21 @@ fn monitor_of(played: &mut Option<Game>) -> HMONITOR {
     played.map(|g| g.monitor()).filter(|m| !m.is_invalid()).unwrap_or_else(screens::main)
 }
 
+fn is_window_mode(config: &Config) -> bool {
+    only_window(&config.monitor) || config.is_window_region()
+}
+
 /// Changes when another monitor should be recorded. Cheap enough to ask every second.
 fn screens_now(config: &Config, played: &mut Option<Game>) -> (HMONITOR, i32) {
-    if config.monitor == ACTIVE || only_window(&config.monitor) {
+    if config.monitor == ACTIVE || is_window_mode(config) {
         return (monitor_of(played), 0);
     }
+    let monitor = match config.active_region() {
+        Some(RegionTarget::Screen { monitor, .. }) => monitor.as_str(),
+        _ => config.monitor.as_str(),
+    };
     // Only a chosen monitor can come back when one is plugged in.
-    let count = if config.monitor.is_empty() { 0 } else { unsafe { GetSystemMetrics(SM_CMONITORS) } };
+    let count = if monitor.is_empty() { 0 } else { unsafe { GetSystemMetrics(SM_CMONITORS) } };
     (screens::main(), count)
 }
 
@@ -84,7 +92,7 @@ fn session(shared: &Shared, config: &Config, stop: &AtomicBool, played: &mut Opt
     unsafe {
         // Only the window of the game is wanted, so nothing is recorded before there is one. Some games change their size
         // when the user goes to another window, which starts a new session, but they still draw.
-        while only_window(&config.monitor) && game::recorded().is_none() && !played.is_some_and(|g| g.is_shown()) {
+        while is_window_mode(config) && game::recorded().is_none() && !played.is_some_and(|g| g.is_shown()) {
             if stop.load(Ordering::Relaxed) {
                 return Ok(());
             }
@@ -96,24 +104,29 @@ fn session(shared: &Shared, config: &Config, stop: &AtomicBool, played: &mut Opt
             std::thread::sleep(Duration::from_millis(250));
         }
         let screens_before = screens_now(config, played);
-        let window = played.filter(|_| only_window(&config.monitor)).map(|g| g.window());
+        let window = played.filter(|_| is_window_mode(config)).map(|g| g.window());
         let whole = window.is_some() && fills_monitor(*played);
         let only = window.filter(|_| !whole);
-        let (monitor, screen) = if screens_before.1 == 0 && !config.monitor.is_empty() { (screens_before.0, screens::rate(screens_before.0)) } else { screens::find(&config.monitor) };
-        let fps = config.fps;
-        let rates = (fps, screen);
+        let (monitor, screen) = if let Some(RegionTarget::Screen { monitor: id, .. }) = config.active_region() {
+            screens::find(id)
+        } else if screens_before.1 == 0 && !config.monitor.is_empty() {
+            (screens_before.0, screens::rate(screens_before.0))
+        } else {
+            screens::find(&config.monitor)
+        };
+        let rates = (config.fps, screen);
         // On the card of the monitor, or every picture has to travel from one card to the other. The first card is the one
         // that Windows picks by itself. A card that can't encode, such as a USB screen adapter, is no help.
         let other = screens::card(monitor).filter(|c| c.0 > 0);
-        let on_other = other.and_then(|c| Parts::open(Some(&c.1), monitor, only, config, rates).ok()).filter(|p| p.encoder.is_chip());
+        let on_other = other.and_then(|c| Parts::open(Some(&c.1), monitor, only, config, rates, *played).ok()).filter(|p| p.encoder.is_chip());
         if on_other.is_some() {
             log_aside("Recording on the graphics card that the monitor is connected to.".into());
         }
         let parts = match on_other {
             Some(p) => p,
-            None => Parts::open(None, monitor, only, config, rates)?,
+            None => Parts::open(None, monitor, only, config, rates, *played)?,
         };
-        let Parts { device, context, mut source, mut converter, mut encoder, size: (width, height) } = parts;
+        let Parts { device, context, mut source, mut converter, mut encoder, size: (width, height), fps, stretch } = parts;
         let (encoder_hevc, bitrate) = (encoder.hevc, encoder.bitrate);
 
         let timer = Timer::new()?;
@@ -171,10 +184,27 @@ fn session(shared: &Shared, config: &Config, stop: &AtomicBool, played: &mut Opt
                 Next::Changed => return Ok(()),
             }
 
+            if config.is_window_region()
+                && !matches!(source, Source::Newer(Newer { window: Some(_), .. }))
+                && let Some(new_rect) = played
+                    .and_then(|g| g.client_screen_rect())
+                    .and_then(|r| screens::bounds(monitor).and_then(|m| screens::to_monitor_crop(m, r, source.size())))
+                    .map(|[l, t, w, h]| RECT { left: l as i32, top: t as i32, right: (l + w) as i32, bottom: (t + h) as i32 })
+            {
+                match converter.crop() {
+                    Some(old) if (old.right - old.left, old.bottom - old.top) != (new_rect.right - new_rect.left, new_rect.bottom - new_rect.top) => {
+                        return Ok(());
+                    }
+                    Some(old) if old != new_rect => converter.set_crop(new_rect, stretch),
+                    _ => {}
+                }
+            }
+
             if converter.input.is_some()
                 && let Some(done) = SHOT.lock().unwrap().take()
             {
-                let shot = converter.picture().and_then(|p| Shot::take(&device, &p));
+                let crop = converter.crop();
+                let shot = converter.picture().and_then(|p| Shot::take(&device, &p, crop));
                 std::thread::spawn(move || done(shot));
             }
 
@@ -362,6 +392,51 @@ impl Trial {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum HardwareTier {
+    Old,
+    MidRange,
+    TopTier,
+}
+
+fn hardware_tier(has_chip: bool, dedicated_vram_mb: u64, total_ram_mb: u64) -> HardwareTier {
+    if !has_chip {
+        HardwareTier::Old
+    } else if dedicated_vram_mb >= 6144 && total_ram_mb >= 16384 {
+        HardwareTier::TopTier
+    } else {
+        HardwareTier::MidRange
+    }
+}
+
+/// Computes `(video_size, fps, bitrate_mbps, quality)` for an auto-balanced region without changing user config.
+fn auto_balanced(region: (u32, u32), config: &Config, tier: HardwareTier) -> ((u32, u32), u32, u32, u32) {
+    let (rw, rh) = own_size(region.0, region.1);
+    let scaled = |base: u32, w: u32, h: u32| ((base as u64 * (w as u64 * h as u64)).div_ceil(1920 * 1080)) as u32;
+    match tier {
+        HardwareTier::Old => {
+            let (w, h) = if rh > 720 { ((rw * 720 / rh) & !1, 720) } else { (rw, rh) };
+            ((w.max(2), h.max(2)), config.fps.min(30), scaled(10, w, h).clamp(3, 10), 0)
+        }
+        HardwareTier::MidRange => ((rw, rh), config.fps.min(60), scaled(20, rw, rh).clamp(4, 20), config.quality),
+        HardwareTier::TopTier => {
+            let bitrate = if (rw as u64 * rh as u64) < 1920 * 1080 {
+                scaled(config.bitrate_mbps, rw, rh).clamp(config.bitrate_mbps.min(4), config.bitrate_mbps)
+            } else {
+                config.bitrate_mbps
+            };
+            ((rw, rh), config.fps, bitrate, config.quality)
+        }
+    }
+}
+
+/// Estimates the auto-balanced settings for a region size without creating a D3D11 device.
+pub fn preview_auto_balanced(region: (u32, u32), config: &Config) -> ((u32, u32), u32, u32, u32) {
+    let has_chip = crate::encoder::available(true, false).is_ok_and(|e| !e.is_empty());
+    let tier = hardware_tier(has_chip, screens::primary_vram_mb(), crate::total_memory());
+    auto_balanced(region, config, tier)
+}
+
 /// Everything a recording needs, on one graphics card.
 struct Parts {
     device: ID3D11Device,
@@ -371,18 +446,53 @@ struct Parts {
     encoder: Encoder,
     /// Of the video.
     size: (u32, u32),
+    fps: u32,
+    stretch: bool,
 }
 
 impl Parts {
-    fn open(card: Option<&IDXGIAdapter1>, monitor: HMONITOR, window: Option<HWND>, config: &Config, rates: (u32, i32)) -> Result<Self> {
+    fn open(card: Option<&IDXGIAdapter1>, monitor: HMONITOR, window: Option<HWND>, config: &Config, rates: (u32, i32), played: Option<Game>) -> Result<Self> {
         let (device, context) = step("Graphics card", create_device(card))?;
         let source = step("Screen", Source::new(&device, &context, monitor, window, config, rates))?;
         let (screen_width, screen_height) = source.size();
-        let (width, height) = config.video_size.unwrap_or(own_size(screen_width, screen_height));
-        let converter = step("Picture", Converter::new(&device, &context, screen_width, screen_height, width, height, config.stretch))?;
-        let settings = Settings { width, height, fps: rates.0, bitrate: config.bitrate_mbps * 1_000_000, hevc: config.hevc, quality: config.quality };
+        let crop_rect = match config.active_region() {
+            Some(RegionTarget::Screen { x, y, width, height, .. }) => {
+                crate::config::normalize_rect(*x as i32, *y as i32, *width as i32, *height as i32, (screen_width, screen_height))
+            }
+            Some(RegionTarget::Window { .. }) => {
+                if matches!(source, Source::Newer(Newer { window: Some(_), .. })) {
+                    played.and_then(|g| g.client_inset((screen_width, screen_height)))
+                } else {
+                    played
+                        .and_then(|g| g.client_screen_rect())
+                        .and_then(|r| screens::bounds(monitor).and_then(|m| screens::to_monitor_crop(m, r, (screen_width, screen_height))))
+                }
+            }
+            None => None,
+        }
+        .map(|[l, t, w, h]| RECT { left: l as i32, top: t as i32, right: (l + w) as i32, bottom: (t + h) as i32 });
+        let effective_source = crop_rect.map_or((screen_width, screen_height), |r| ((r.right - r.left) as u32, (r.bottom - r.top) as u32));
+        let ((width, height), fps, bitrate_mbps, quality, stretch) = if config.active_region().is_some() && config.region_auto {
+            let has_chip = crate::encoder::available(true, false).is_ok_and(|e| !e.is_empty());
+            let tier = hardware_tier(has_chip, screens::adapter_vram_mb(&device), crate::total_memory());
+            let (size, fps, bitrate, quality) = auto_balanced(effective_source, config, tier);
+            (size, fps, bitrate, quality, false)
+        } else {
+            (
+                config.video_size.unwrap_or(own_size(effective_source.0, effective_source.1)),
+                rates.0,
+                config.bitrate_mbps,
+                config.quality,
+                config.stretch,
+            )
+        };
+        let mut converter = step("Picture", Converter::new(&device, &context, screen_width, screen_height, width, height, stretch))?;
+        if let Some(crop) = crop_rect {
+            converter.set_crop(crop, stretch);
+        }
+        let settings = Settings { width, height, fps, bitrate: bitrate_mbps * 1_000_000, hevc: config.hevc, quality };
         let encoder = step("Video encoder", Encoder::new(&device, settings))?;
-        Ok(Parts { device, context, source, converter, encoder, size: (width, height) })
+        Ok(Parts { device, context, source, converter, encoder, size: (width, height), fps, stretch })
     }
 }
 
@@ -641,7 +751,10 @@ impl Newer {
             }
             next = Next::New;
         }
-        if let Some(pointer) = self.pointer.take() {
+        if let Some(mut pointer) = self.pointer.take() {
+            if let Some(c) = converter.crop {
+                pointer.set_origin(POINT { x: c.left, y: c.top });
+            }
             converter.pointer = Some(pointer);
         }
         let screen = converter.screen;
@@ -709,6 +822,8 @@ pub struct Converter {
     /// Where the screen is in the video.
     area: RECT,
     screen: (u32, u32),
+    output_size: (u32, u32),
+    crop: Option<RECT>,
     outputs: RefCell<Vec<(ID3D11Texture2D, u32, ID3D11VideoProcessorOutputView)>>,
 }
 
@@ -752,7 +867,20 @@ impl Converter {
             }
             context.VideoProcessorSetStreamColorSpace1(&processor, 0, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
             context.VideoProcessorSetOutputColorSpace1(&processor, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709);
-            Ok(Converter { context, device: video, list, processor, input: None, inputs: Vec::new(), pointer: None, area, screen: (screen_width, screen_height), outputs: RefCell::default() })
+            Ok(Converter {
+                context,
+                device: video,
+                list,
+                processor,
+                input: None,
+                inputs: Vec::new(),
+                pointer: None,
+                area,
+                screen: (screen_width, screen_height),
+                output_size: (width, height),
+                crop: None,
+                outputs: RefCell::default(),
+            })
         }
     }
 
@@ -782,9 +910,51 @@ impl Converter {
         Ok(())
     }
 
+    pub fn crop(&self) -> Option<RECT> {
+        self.crop
+    }
+
+    pub fn set_crop(&mut self, crop: RECT, stretch: bool) {
+        self.crop = Some(crop);
+        let crop_size = ((crop.right - crop.left).max(2) as u32, (crop.bottom - crop.top).max(2) as u32);
+        self.screen = crop_size;
+        let area = if stretch {
+            RECT { right: self.output_size.0 as i32, bottom: self.output_size.1 as i32, ..Default::default() }
+        } else {
+            fit(crop_size.0, crop_size.1, self.output_size.0, self.output_size.1)
+        };
+        self.area = area;
+        unsafe {
+            self.context.VideoProcessorSetStreamSourceRect(&self.processor, 0, true, Some(&crop));
+            self.context.VideoProcessorSetStreamDestRect(&self.processor, 0, !stretch, (!stretch).then_some(&area));
+            if !stretch {
+                let black = D3D11_VIDEO_COLOR {
+                    Anonymous: D3D11_VIDEO_COLOR_0 { RGBA: D3D11_VIDEO_COLOR_RGBA { R: 0.0, G: 0.0, B: 0.0, A: 1.0 } },
+                };
+                self.context.VideoProcessorSetOutputBackgroundColor(&self.processor, false, &black);
+            }
+        }
+        if let Some(pointer) = &mut self.pointer {
+            pointer.set_origin(POINT { x: crop.left, y: crop.top });
+        }
+    }
+
     /// Leaves out what is next to a picture that doesn't fill its texture.
     fn use_part(&self, size: SizeInt32) {
-        let part = RECT { right: size.Width, bottom: size.Height, ..Default::default() };
+        let part = match self.crop {
+            Some(c) => {
+                let left = c.left.clamp(0, size.Width);
+                let top = c.top.clamp(0, size.Height);
+                let right = c.right.clamp(left, size.Width);
+                let bottom = c.bottom.clamp(top, size.Height);
+                if right > left && bottom > top {
+                    RECT { left, top, right, bottom }
+                } else {
+                    RECT { right: size.Width, bottom: size.Height, ..Default::default() }
+                }
+            }
+            None => RECT { right: size.Width, bottom: size.Height, ..Default::default() },
+        };
         unsafe { self.context.VideoProcessorSetStreamSourceRect(&self.processor, 0, true, Some(&part)) };
     }
 
@@ -1085,5 +1255,43 @@ mod tests {
         assert!(parameter_sets(&[0, 0, 1], false).is_empty());
         let hevc = [0, 0, 0, 1, 0x40, 1, 5, 0, 0, 0, 1, 0x42, 1, 6, 0, 0, 0, 1, 0x44, 1, 7, 0, 0, 1, 0x26, 1, 9];
         assert_eq!(parameter_sets(&hevc, true), hevc[..21]); // VPS, SPS and PPS, not the picture
+    }
+
+    #[test]
+    fn auto_balanced_scales_per_hardware_tier() {
+        assert_eq!(hardware_tier(false, 8192, 32768), HardwareTier::Old);
+        assert_eq!(hardware_tier(true, 4096, 16384), HardwareTier::MidRange);
+        assert_eq!(hardware_tier(true, 8192, 8192), HardwareTier::MidRange);
+        assert_eq!(hardware_tier(true, 6144, 16384), HardwareTier::TopTier);
+
+        let folder = std::env::temp_dir().join(format!("crust-tier-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("config.txt");
+        let mut cfg = crate::config::load(&file, false).unwrap();
+        let _ = std::fs::remove_dir_all(&folder);
+        cfg.fps = 144;
+        cfg.bitrate_mbps = 40;
+        cfg.quality = 23;
+
+        for region in [(320, 240), (640, 480), (800, 600), (1024, 768), (1920, 1080), (2560, 1440)] {
+            let (old_size, old_fps, old_br, old_q) = auto_balanced(region, &cfg, HardwareTier::Old);
+            assert!(old_size.1 <= 720 && old_fps == 30 && (3..=10).contains(&old_br) && old_q == 0);
+            assert_eq!((old_size.0 % 2, old_size.1 % 2), (0, 0));
+
+            let (mid_size, mid_fps, mid_br, mid_q) = auto_balanced(region, &cfg, HardwareTier::MidRange);
+            assert_eq!((mid_size, mid_fps, mid_q), (region, 60, 23));
+            assert!((4..=20).contains(&mid_br));
+
+            let (top_size, top_fps, top_br, top_q) = auto_balanced(region, &cfg, HardwareTier::TopTier);
+            assert_eq!((top_size, top_fps, top_q), (region, 144, 23));
+            if (region.0 as u64 * region.1 as u64) >= 1920 * 1080 {
+                assert_eq!(top_br, 40);
+            } else {
+                assert!((4..=40).contains(&top_br));
+            }
+        }
+
+        cfg.bitrate_mbps = 2;
+        assert_eq!(auto_balanced((320, 240), &cfg, HardwareTier::TopTier).2, 2);
     }
 }

@@ -17,6 +17,10 @@ pub struct Config {
     pub fps: u32,
     /// The id of the monitor to record, from `screens`, or what `chosen` reads. Empty is the main one.
     pub monitor: String,
+    /// Saved region target, used when `monitor == REGION`.
+    pub region: Option<RegionTarget>,
+    /// True to compute native region size and hardware-tiered bitrate/FPS without overwriting main settings.
+    pub region_auto: bool,
     /// None keeps the screen's own size.
     pub video_size: Option<(u32, u32)>,
     /// Off keeps the game's shape and adds black bars.
@@ -64,6 +68,8 @@ pub struct Config {
     pub mic_key: Hotkey,
     /// Takes a screenshot.
     pub shot_key: Hotkey,
+    /// Re-picks the active capture region mid-game.
+    pub region_key: Hotkey,
     /// Starts without the settings window.
     pub autostart: bool,
     /// Whether it is turned on then.
@@ -82,11 +88,54 @@ impl Config {
     pub fn discord_heard(&self) -> bool {
         self.pc_sound && self.game_only && self.discord_sound
     }
+
+    pub fn active_region(&self) -> Option<&RegionTarget> {
+        self.region.as_ref().filter(|_| is_region(&self.monitor))
+    }
+
+    pub fn is_window_region(&self) -> bool {
+        matches!(self.active_region(), Some(RegionTarget::Window { .. }))
+    }
+
+    pub fn chosen_game(&self) -> Option<&str> {
+        chosen(&self.monitor).map(|c| c.0).or_else(|| match self.active_region() {
+            Some(RegionTarget::Window { file, .. }) => Some(file.as_str()),
+            _ => None,
+        })
+    }
 }
 
 /// Instead of the id of a monitor: the one the game is on, or only the window of the game.
 pub const ACTIVE: &str = "active";
 pub const GAME: &str = "game";
+pub const REGION: &str = "region";
+pub const MIN_REGION: u32 = 128;
+pub const MAX_REGION: u32 = 4096;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum RegionTarget {
+    Screen { monitor: String, x: u32, y: u32, width: u32, height: u32 },
+    Window { file: String, name: String },
+}
+
+pub fn is_region(monitor: &str) -> bool {
+    monitor == REGION
+}
+
+/// Clamps a rectangle into `bounds`, enforces even alignment for NV12/H.264, caps at `MAX_REGION`,
+/// and rejects areas smaller than `MIN_REGION`.
+pub fn normalize_rect(x: i32, y: i32, w: i32, h: i32, bounds: (u32, u32)) -> Option<[u32; 4]> {
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let left = x.clamp(0, bounds.0 as i32) as u32 & !1;
+    let top = y.clamp(0, bounds.1 as i32) as u32 & !1;
+    let right = x.saturating_add(w).clamp(0, bounds.0 as i32) as u32 & !1;
+    let bottom = y.saturating_add(h).clamp(0, bounds.1 as i32) as u32 & !1;
+    let width = right.saturating_sub(left).min(MAX_REGION) & !1;
+    let height = bottom.saturating_sub(top).min(MAX_REGION) & !1;
+    (width >= MIN_REGION && height >= MIN_REGION).then_some([left, top, width, height])
+}
 
 /// The file and the name of the only game to record, from a monitor like "game:cs2/Counter-Strike 2".
 pub fn chosen(monitor: &str) -> Option<(&str, &str)> {
@@ -206,6 +255,8 @@ fn defaults(base: &Path) -> Config {
         bitrate_mbps: 20,
         fps: 60,
         monitor: String::new(),
+        region: None,
+        region_auto: true,
         video_size: Some((1920, 1080)),
         stretch: true,
         hevc: false,
@@ -234,6 +285,7 @@ fn defaults(base: &Path) -> Config {
         discord_key: hotkey_from(2, 0x76).unwrap(),
         mic_key: hotkey_from(2, 0x75).unwrap(),
         shot_key: hotkey_from(2, 0x7A).unwrap(),
+        region_key: hotkey_from(2, 0x7B).unwrap(),
         autostart: false,
         autostart_on: false,
         auto_on_off: false,
@@ -251,15 +303,21 @@ fn to_text(c: &Config, base: &Path) -> String {
         Ok(p) => p,
         Err(_) => &c.output,
     };
+    let region = match &c.region {
+        None => "off".into(),
+        Some(RegionTarget::Screen { monitor, x, y, width, height }) => format!("screen:{monitor}:{x},{y},{width},{height}"),
+        Some(RegionTarget::Window { file, name }) => format!("window:{file}/{name}"),
+    };
     format!(
         "# Written by the settings window. Right-click the Crust icon near the clock, then Settings.\n\
-         replay_seconds = {}\nbitrate_mbps = {}\nconstant_quality = {}\nfps = {}\nmonitor = {}\nvideo_size = {size}\nstretch = {}\nhevc = {}\ndiscord_copy = {}\nmouse = {}\nreplay_in = {}\npc_sound = {}\ngame_sound_only = {}\ndiscord_sound = {}\ndiscord_volume = {}\ndiscord_status = {}\noutput_device = {}\npc_volume = {}\nmic = {}\nmic_muted = {}\nmic_volume = {}\nmic_device = {}\nmic_own_file = {}\ncrust_volume = {}\n\
-         save_replay_key = {}\nrecord_key = {}\non_off_key = {}\ndiscord_copy_key = {}\nmic_key = {}\nscreenshot_key = {}\nstart_with_windows = {}\nstart_turned_on = {}\nauto_on_off = {}\ngo_first_when_busy = {}\noutput_folder = {}\ndesktop_folder = {}\nsettings_window_size = {}x{}\n",
+         replay_seconds = {}\nbitrate_mbps = {}\nconstant_quality = {}\nfps = {}\nmonitor = {}\nregion = {region}\nregion_auto = {}\nvideo_size = {size}\nstretch = {}\nhevc = {}\ndiscord_copy = {}\nmouse = {}\nreplay_in = {}\npc_sound = {}\ngame_sound_only = {}\ndiscord_sound = {}\ndiscord_volume = {}\ndiscord_status = {}\noutput_device = {}\npc_volume = {}\nmic = {}\nmic_muted = {}\nmic_volume = {}\nmic_device = {}\nmic_own_file = {}\ncrust_volume = {}\n\
+         save_replay_key = {}\nrecord_key = {}\non_off_key = {}\ndiscord_copy_key = {}\nmic_key = {}\nscreenshot_key = {}\nregion_key = {}\nstart_with_windows = {}\nstart_turned_on = {}\nauto_on_off = {}\ngo_first_when_busy = {}\noutput_folder = {}\ndesktop_folder = {}\nsettings_window_size = {}x{}\n",
         c.replay_seconds,
         c.bitrate_mbps,
         c.quality,
         c.fps,
         c.monitor,
+        if c.region_auto { "on" } else { "off" },
         if c.stretch { "on" } else { "off" },
         if c.hevc { "on" } else { "off" },
         if c.discord_hevc { "hevc" } else { "h264" },
@@ -288,6 +346,7 @@ fn to_text(c: &Config, base: &Path) -> String {
         c.discord_key.saved(),
         c.mic_key.saved(),
         c.shot_key.saved(),
+        c.region_key.saved(),
         if c.autostart { "on" } else { "off" },
         if c.autostart_on { "on" } else { "off" },
         if c.auto_on_off { "on" } else { "off" },
@@ -323,6 +382,8 @@ fn parse(text: &str, base: &Path) -> Result<Config, String> {
             "bitrate_mbps" => c.bitrate_mbps = number(1, 150)?,
             "fps" => c.fps = number(10, 240)?,
             "monitor" => c.monitor = value.into(),
+            "region" => c.region = parse_region(value)?,
+            "region_auto" => c.region_auto = switch()?,
             "video_size" => c.video_size = parse_size(value)?,
             "stretch" => c.stretch = switch()?,
             "hevc" => c.hevc = switch()?,
@@ -371,6 +432,7 @@ fn parse(text: &str, base: &Path) -> Result<Config, String> {
             // From a version that had them.
             "short_clip_key" | "short_clip_seconds" => {}
             "screenshot_key" => c.shot_key = parse_hotkey(value)?,
+            "region_key" => c.region_key = parse_hotkey(value)?,
             "start_with_windows" => c.autostart = switch()?,
             "start_turned_on" => c.autostart_on = switch()?,
             "desktop_folder" => c.desktop_folder = switch()?,
@@ -386,13 +448,42 @@ fn parse(text: &str, base: &Path) -> Result<Config, String> {
     }
     // Settings from before these keys existed may use their normal ones for something else.
     let mut taken = vec![c.save_key.clone(), c.record_key.clone(), c.on_off_key.clone(), c.discord_key.clone()];
-    for key in [&mut c.mic_key, &mut c.shot_key] {
+    for key in [&mut c.mic_key, &mut c.shot_key, &mut c.region_key] {
         if taken.contains(key) {
             *key = (0x70..=0x7B).filter_map(|vk| hotkey_from(2, vk).ok()).find(|k| !taken.contains(k)).unwrap();
         }
         taken.push(key.clone());
     }
     Ok(c)
+}
+
+fn parse_region(text: &str) -> Result<Option<RegionTarget>, String> {
+    if text.is_empty() || text == "off" {
+        return Ok(None);
+    }
+    if let Some(rest) = text.strip_prefix("window:") {
+        let Some((file, name)) = rest.split_once('/') else {
+            return Err(format!("region must be off, screen:<monitor>:<x>,<y>,<w>,<h>, or window:<file>/<name>, not {text}"));
+        };
+        if file.is_empty() || name.is_empty() {
+            return Err(format!("region window file and name must not be empty: {text}"));
+        }
+        return Ok(Some(RegionTarget::Window { file: file.into(), name: name.into() }));
+    }
+    if let Some(rest) = text.strip_prefix("screen:") {
+        let Some((monitor, coords)) = rest.rsplit_once(':') else {
+            return Err(format!("region must be screen:<monitor>:<x>,<y>,<w>,<h>, not {text}"));
+        };
+        let parts: Vec<u32> = coords.split(',').map(|p| p.trim().parse()).collect::<Result<_, _>>()
+            .map_err(|_| format!("region coordinates must be whole numbers: {text}"))?;
+        let [x, y, width, height] = parts.try_into().map_err(|_| format!("region needs x,y,w,h: {text}"))?;
+        let side = |n: u32| n % 2 == 0 && (MIN_REGION..=MAX_REGION).contains(&n);
+        if !side(width) || !side(height) {
+            return Err(format!("region size must be even and from {MIN_REGION} to {MAX_REGION}: {text}"));
+        }
+        return Ok(Some(RegionTarget::Screen { monitor: monitor.into(), x, y, width, height }));
+    }
+    Err(format!("region must be off, screen:<monitor>:<x>,<y>,<w>,<h>, or window:<file>/<name>, not {text}"))
 }
 
 pub fn parse_size(text: &str) -> Result<Option<(u32, u32)>, String> {
@@ -609,5 +700,32 @@ mod tests {
     fn absolute_output_folder_wins() {
         let c = parse("\u{feff}output_folder = E:\\Clips", Path::new("D:\\app")).unwrap();
         assert_eq!(c.output, Path::new("E:\\Clips"));
+    }
+
+    #[test]
+    fn region_rects_round_clamp_and_validate() {
+        assert_eq!(normalize_rect(101, 51, 321, 241, (1920, 1080)), Some([100, 50, 322, 242]));
+        assert_eq!(normalize_rect(-20, -10, 660, 490, (1920, 1080)), Some([0, 0, 640, 480]));
+        assert_eq!(normalize_rect(0, 0, 5120, 4500, (5120, 4500)), Some([0, 0, 4096, 4096]));
+        assert_eq!(normalize_rect(0, 0, 127, 240, (1920, 1080)), None);
+        assert_eq!(normalize_rect(0, 0, 0, 240, (1920, 1080)), None);
+
+        let base = Path::new("X:\\app");
+        let mut c = defaults(base);
+        c.monitor = REGION.into();
+        c.region_auto = false;
+        c.region = Some(RegionTarget::Screen { monitor: "6c1e-5b09-4352".into(), x: 100, y: 200, width: 800, height: 600 });
+        assert_eq!(parse(&to_text(&c, base), base), Ok(c.clone()));
+        assert_eq!(c.chosen_game(), None);
+
+        c.region = Some(RegionTarget::Window { file: "th06".into(), name: "Touhou 6".into() });
+        assert_eq!(parse(&to_text(&c, base), base), Ok(c.clone()));
+        assert_eq!(c.chosen_game(), Some("th06"));
+        assert!(c.is_window_region());
+
+        for bad in ["region = bogus", "region = window:onlyfile", "region = window:/Name", "region = screen:m:1,2,100,200", "region = screen:m:1,2,129,240", "region = screen:m:1,2,3"] {
+            assert!(parse(bad, base).is_err(), "{bad}");
+        }
+        assert_eq!(parse("save_replay_key = Ctrl+F12", base).unwrap().region_key.text, "Ctrl+F1");
     }
 }
