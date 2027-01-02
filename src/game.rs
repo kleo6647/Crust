@@ -3,8 +3,8 @@
 
 use windows::Win32::Foundation::*;
 use std::sync::Mutex;
-use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
-use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
+use windows::Win32::Graphics::Gdi::{ClientToScreen, GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
 use windows::Win32::System::Diagnostics::ToolHelp::*;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -218,6 +218,37 @@ impl Game {
         unsafe { MonitorFromWindow(self.window, MONITOR_DEFAULTTONEAREST) }
     }
 
+    /// The window's client area in virtual screen coordinates, if at least `MIN_REGION` on each side.
+    pub fn client_screen_rect(&self) -> Option<RECT> {
+        unsafe {
+            let mut client = RECT::default();
+            GetClientRect(self.window, &mut client).ok()?;
+            if client.right < crate::config::MIN_REGION as i32 || client.bottom < crate::config::MIN_REGION as i32 {
+                return None;
+            }
+            let mut origin = POINT::default();
+            ClientToScreen(self.window, &mut origin).ok().ok()?;
+            Some(RECT { left: origin.x, top: origin.y, right: origin.x + client.right, bottom: origin.y + client.bottom })
+        }
+    }
+
+    /// Crop rectangle for the client area inside a WGC window capture of size `capture_size`.
+    pub fn client_inset(&self, capture_size: (u32, u32)) -> Option<[u32; 4]> {
+        unsafe {
+            let mut frame = RECT::default();
+            let got = DwmGetWindowAttribute(
+                self.window,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                &mut frame as *mut _ as _,
+                size_of::<RECT>() as u32,
+            );
+            if got.is_err() {
+                GetWindowRect(self.window, &mut frame).ok()?;
+            }
+            compute_client_inset(frame, self.client_screen_rect()?, capture_size)
+        }
+    }
+
     /// Whether its window can be recorded, also behind other ones. A minimized game draws nothing.
     pub fn is_shown(&self) -> bool {
         !self.is_hidden() && is_big(self.window)
@@ -262,6 +293,16 @@ impl Game {
         let length = unsafe { GetWindowTextW(self.window, &mut text) };
         clean(&String::from_utf16_lossy(&text[..length.max(0) as usize]))
     }
+}
+
+pub(crate) fn compute_client_inset(frame: RECT, client: RECT, capture_size: (u32, u32)) -> Option<[u32; 4]> {
+    crate::config::normalize_rect(
+        client.left - frame.left,
+        client.top - frame.top,
+        client.right - client.left,
+        client.bottom - client.top,
+        capture_size,
+    )
 }
 
 fn clean(title: &str) -> Option<String> {
@@ -343,5 +384,16 @@ mod tests {
         let mut child = std::process::Command::new("cmd").args(["/c", "exit"]).spawn().unwrap();
         child.wait().unwrap();
         assert!(!Game::of(child.id()).is_running());
+    }
+
+    #[test]
+    fn computes_client_inset_for_windows_and_borderless() {
+        let frame = RECT { left: 100, top: 100, right: 916, bottom: 739 };
+        let client = RECT { left: 108, top: 131, right: 908, bottom: 731 };
+        assert_eq!(compute_client_inset(frame, client, (816, 639)), Some([8, 30, 800, 600]));
+        let full = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        assert_eq!(compute_client_inset(full, full, (1920, 1080)), Some([0, 0, 1920, 1080]));
+        let tiny = RECT { left: 10, top: 10, right: 100, bottom: 100 };
+        assert_eq!(compute_client_inset(full, tiny, (1920, 1080)), None);
     }
 }

@@ -251,7 +251,11 @@ impl App {
         std::thread::spawn(move || sound::play(sound::SAVED, volume));
         // There is no notification before it is saved, or it would be in the picture.
         let (folder, kind) = self.place("Screenshot");
-        let shape = self.config.video_size.filter(|_| self.config.stretch);
+        let shape = if self.config.active_region().is_some() && self.config.region_auto {
+            None
+        } else {
+            self.config.video_size.filter(|_| self.config.stretch)
+        };
         let window = self.window;
         *video::SHOT.lock().unwrap() = Some(Box::new(move |shot| {
             unsafe {
@@ -807,7 +811,7 @@ fn run(on: bool, show_settings: bool, skip: u32) -> std::result::Result<(), Stri
             config::bring(&before, &file);
         }
         let config = config::load(&file, on && has_no_chip())?;
-        game::choose(config::chosen(&config.monitor).map_or("", |c| c.0));
+        game::choose(config.chosen_game().unwrap_or(""));
         remember_folder();
         set_autostart(config.autostart, config.autostart_on);
         audio::MUTED.store(config.mic_muted, Ordering::Relaxed);
